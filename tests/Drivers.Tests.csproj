@@ -1,0 +1,26 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- Standalone harness for the engine-free half of the mod: the run planner and the
+       roster's save format. References no game or MelonLoader assemblies, so it builds and
+       runs anywhere.
+       Run it with:  dotnet run
+       An XML comment may not contain a double hyphen, so no CLI flags are written literally
+       here. -->
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <AssemblyName>Drivers.Tests</AssemblyName>
+    <LangVersion>latest</LangVersion>
+    <Nullable>disable</Nullable>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="..\src\MiniJson.cs" Link="MiniJson.cs" />
+    <Compile Include="..\src\DriverModel.cs" Link="DriverModel.cs" />
+    <Compile Include="..\src\TripPlanner.cs" Link="TripPlanner.cs" />
+    <Compile Include="Tests.cs" />
+  </ItemGroup>
+
+</Project>
