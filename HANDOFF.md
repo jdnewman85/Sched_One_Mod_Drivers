@@ -599,6 +599,35 @@ idle throttle waited forever.
 - Version 1.0.0 (MelonInfo + csproj), LICENSE (MIT), CHANGELOG.md added. The tests
   print their own count; do not quote it here, it goes stale.
 
+## The curfew-sign round (user-reported: Barn exit clips the sign, backup barely moves)
+
+Reported live: exiting the Barn the van sometimes hits the curfew/VMS sign near
+(135, 15), then "attempts to back up and right itself, but barely moves". Root causes,
+both measured in the session log:
+
+- **The hairpin trim's exit point varies.** Two of three excisions that session cut
+  the corner to (150,8)->(142,15) - an exit aimed right past the sign - versus the
+  clean (137,13). Fix: after the "locally straight" extension, the splice's drive
+  line (chord both directions plus the first exit stretch) is swept with the
+  van-sized OverlapBox and the exit slides further down the street while any sweep
+  reads blocked.
+- **The pin detector never fired on a rocking van** - zero pinned/beached lines in
+  the whole session while the user watched it struggle. The agent's own reverse
+  recovery rocks the van, instantaneous speed blips over the 0.5 m/s threshold twice
+  a second, and the 6 s clock reset every blip. Fix: pinned is now judged by
+  DISPLACEMENT - an anchor position, reset only when the van escapes 2.5 m; throttle
+  >= 0.3 with 6 s inside the anchor radius = pinned -> glide rescue
+  (`RescueToGlide`, shared with the 75 s idle-beach path).
+
+Same round, found while verifying: **a taxi that parks while the run is enabled left
+the phase in ArrivingAtDest**, and the next tick - taxi flag already cleared - read
+"parked at a bay with cargo" against the REAL run and phantom-unloaded for 180 s
+before boomeranging home. Park's taxi branch now returns the trip to Idle directly.
+And `driver stop` now cancels a pending taxi (it was the documented cancel, but only
+cleared the run). Verified live: post-fix taxi arrival reads Idle within a tick, and
+a Barn->Docks leg tracked the street line clean past the sign with a legitimate
+red-light wait en route.
+
 ## Loose ends / future work
 - **Native Navigate fails toward the Barn road node (165,0,25)** from everywhere,
   while the opposite direction works - those legs run on the glide. Untried levers:

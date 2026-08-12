@@ -323,6 +323,15 @@ namespace Drivers
                 return;
             }
 
+            // 'driver stop' stops everything, a pending or rolling taxi included -
+            // it is also the documented way to cancel a taxi whose van went missing.
+            if (!enabled && record.TaxiTarget.IsSet)
+            {
+                record.ClearTaxi();
+                DriveEngine.Restart(record.EmployeeGuid);
+                Say("The taxi is cancelled.");
+            }
+
             run.Enabled = enabled;
             if (enabled) DriveEngine.Restart(record.EmployeeGuid);
             Roster.MarkDirty();

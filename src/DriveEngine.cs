@@ -90,6 +90,16 @@ namespace Drivers
             /// <summary>When the drivetrain first read pinned (throttle high, speed zero).</summary>
             public float PinnedSince;
 
+            /// <summary>
+            /// Where the van stood when the pin window opened. Pinned is judged by
+            /// displacement from here over the window, not by instantaneous speed: a
+            /// van rocking against an obstacle (the agent's own reverse recovery
+            /// barely moving it - watched at the Barn curfew sign) keeps its speed
+            /// blipping over any threshold, and the old check never fired.
+            /// </summary>
+            public Vector3 PinAnchor;
+            public float PinAnchorAt;
+
             /// <summary>How often this leg's agent froze and was re-launched.</summary>
             public int Relaunches;
 
@@ -1530,68 +1540,73 @@ namespace Drivers
                     if (state.WaitingSince <= 0f) state.WaitingSince = Now;
                     if (Now - state.WaitingSince > 75f && state.Relaunches < 10)
                     {
-                        state.Relaunches++;
-                        DriversMod.Verbose("Agent idle for 75s - beached, not waiting. " +
-                                           "Gliding on (re-launch " + state.Relaunches + ").");
-                        try
-                        {
-                            VehicleAgent agent = vehicle.Agent;
-                            if (agent != null)
-                            {
-                                agent.StopNavigating();
-                                agent.EndDriving();
-                            }
-                        }
-                        catch { }
-                        ResyncMoverToVehicle(vehicle, state);
-                        DisarmSimulation(vehicle);
-                        state.AgentDriving = false;
-                        state.PinnedSince = 0f;
-                        state.WaitingSince = 0f;
-                        state.LaunchedAt = Now;
+                        RescueToGlide(vehicle, state,
+                            "Agent idle for 75s - beached, not waiting.");
                         return;
                     }
                     state.BestDistanceAt = Now;
                     state.PinnedSince = 0f;
+                    state.PinAnchorAt = 0f;
                     return;
                 }
                 state.WaitingSince = 0f;
 
-                if (speed < 0.5f && throttle > 0.5f)
+                // Pinned is judged by DISPLACEMENT over a window, not by instantaneous
+                // speed: a van rocking against an obstacle while the agent's reverse
+                // recovery fights it (watched at the Barn curfew sign) blips over any
+                // speed threshold twice a second and the old check never fired. Escaping
+                // the anchor by a body length is real movement; anything less inside
+                // the window with the throttle working is a pin.
+                if (throttle >= 0.3f)
                 {
-                    if (state.PinnedSince <= 0f) state.PinnedSince = Now;
-                    if (Now - state.PinnedSince > 6f && state.Relaunches < 10)
+                    Vector3 position = vehicle.transform.position;
+                    if (state.PinAnchorAt <= 0f ||
+                        Vector3.Distance(position, state.PinAnchor) > 2.5f)
                     {
-                        state.Relaunches++;
-                        DriversMod.Verbose("Drivetrain pinned (throttle " +
-                                           throttle.ToString("0.0") + ", speed 0) - gliding " +
-                                           "on (re-launch " + state.Relaunches + ").");
-                        try
-                        {
-                            VehicleAgent agent = vehicle.Agent;
-                            if (agent != null)
-                            {
-                                agent.StopNavigating();
-                                agent.EndDriving();
-                            }
-                        }
-                        catch { }
-                        // Resume the glide from the nearest forward point on the route.
-                        ResyncMoverToVehicle(vehicle, state);
-                        DisarmSimulation(vehicle);
-                        state.AgentDriving = false;
-                        state.PinnedSince = 0f;
-                        state.LaunchedAt = Now;   // schedules the next handoff
+                        state.PinAnchor = position;
+                        state.PinAnchorAt = Now;
+                        return;
+                    }
+                    if (Now - state.PinAnchorAt > 6f && state.Relaunches < 10)
+                    {
+                        RescueToGlide(vehicle, state,
+                            "Drivetrain pinned (throttle " + throttle.ToString("0.0") +
+                            ", rocking in place).");
                     }
                     return;
                 }
 
                 state.PinnedSince = 0f;
+                state.PinAnchorAt = 0f;
             }
             catch (Exception ex)
             {
                 DriversMod.Verbose("Agent drive watch failed: " + ex.Message);
             }
+        }
+
+        /// <summary>Take the wheel off a stuck agent and glide on from here.</summary>
+        private static void RescueToGlide(LandVehicle vehicle, TripState state, string why)
+        {
+            state.Relaunches++;
+            DriversMod.Verbose(why + " Gliding on (re-launch " + state.Relaunches + ").");
+            try
+            {
+                VehicleAgent agent = vehicle.Agent;
+                if (agent != null)
+                {
+                    agent.StopNavigating();
+                    agent.EndDriving();
+                }
+            }
+            catch { }
+            ResyncMoverToVehicle(vehicle, state);
+            DisarmSimulation(vehicle);
+            state.AgentDriving = false;
+            state.PinnedSince = 0f;
+            state.PinAnchorAt = 0f;
+            state.WaitingSince = 0f;
+            state.LaunchedAt = Now;   // schedules the next native handoff
         }
 
         /// <summary>Point the mover at wherever the vehicle actually is on the route.</summary>
@@ -1755,6 +1770,20 @@ namespace Drivers
                         if (d1.magnitude > 0.3f && d2.magnitude > 0.3f &&
                             Vector3.Dot(d1.normalized, d2.normalized) > 0.995f)
                             break;
+                        b++;
+                    }
+
+                    // And require the drive line itself to be clear: the spliced chord
+                    // and the first exit stretch are swept with the van-sized box, and
+                    // the exit slides further down the street while either reads
+                    // blocked - "straight" alone still sometimes aimed the corner exit
+                    // at the curfew sign, close enough for the swing to clip it.
+                    for (int extend = 0; extend < 15 && b < count - 5; extend++)
+                    {
+                        bool clear = SegmentClear(pts[a], pts[b]) &&
+                                     SegmentClear(pts[b], pts[a]) &&
+                                     SegmentClear(pts[b], pts[Mathf.Min(b + 4, count - 1)]);
+                        if (clear) break;
                         b++;
                     }
                     if (b - a < 2) return true;
@@ -2299,6 +2328,13 @@ namespace Drivers
                     bool rode = record.TaxiRideAlong;
                     record.ClearTaxi();
                     if (rode) TeleportPlayerBeside(spot, vehicle);
+                    // A finished taxi ends the trip - straight back to rest. Left in
+                    // ArrivingAtDest, the next tick (taxi flag already cleared) read
+                    // "parked at the destination with cargo" against the REAL run and
+                    // phantom-unloaded for three minutes before boomeranging home.
+                    state.Phase = TripPhase.Idle;
+                    state.PhaseEnteredAt = Now;
+                    state.CargoChangedAt = Now;
                     Report(record, state, "taxi - arrived at " + BayName(target));
                 }
                 else
