@@ -79,6 +79,9 @@ namespace Drivers
                 DriversMod.Log(record.DisplayName + " no longer exists in this save (hired in " +
                                "an unsaved session, or fired through the game) - removing them " +
                                "from the driver roster.");
+                // Restore any in-flight leg and free the vehicle claim before the record
+                // disappears - after removal nothing ticks this guid again.
+                DriveEngine.AbortTrip(record, null);
                 roster.Remove(guid);
                 Roster.MarkDirty();
                 Roster.Save();
@@ -105,6 +108,16 @@ namespace Drivers
                 {
                     record.PropertyCode = live;
                     Roster.MarkDirty();
+                    // A moved driver stands down from any taxi too - this must not hide
+                    // behind the runs check below, or a runless driver mid-'driver come'
+                    // keeps hauling the old property's van after the transfer.
+                    if (record.TaxiTarget.IsSet || record.TaxiFrom.IsSet)
+                    {
+                        record.ClearTaxi();
+                        Roster.Save();
+                        DriversMod.Log(record.DisplayName + "'s taxi was cancelled - they now " +
+                                       "work from '" + live + "'.");
+                    }
                 }
 
                 if (record.Runs == null || record.Runs.Count == 0) return;

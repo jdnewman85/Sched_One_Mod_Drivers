@@ -89,14 +89,50 @@ namespace Drivers
                     return;
                 }
 
-                Current = DriverRoster.FromJson(File.ReadAllText(path));
+                string text = File.ReadAllText(path);
+                Current = DriverRoster.FromJson(text);
+
+                // A file whose content clearly held drivers but yielded none is set
+                // aside, not overwritten: the mod saves over this path on quit, and a
+                // truncated or mangled file would otherwise be silently replaced by an
+                // empty roster with no trace to recover from. "Clearly held drivers" is
+                // judged by the raw text, not the parse result - MiniJson is lenient
+                // enough to return a partial object for truncated JSON.
+                if (Current.Drivers.Count == 0 && text != null &&
+                    text.IndexOf("\"guid\"", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    Quarantine(path, "held driver entries that could not be read");
+                    return;
+                }
+
                 DriversMod.Log("Loaded " + Current.Drivers.Count + " driver(s) for save '" + _loadedKey + "'.");
             }
             catch (Exception ex)
             {
-                // A broken roster must never stop the save from loading.
+                // A broken roster must never stop the save from loading - but the file
+                // is preserved: this catch is also reached by transient read failures,
+                // and the quit-time save would otherwise overwrite the only good copy.
                 Current = new DriverRoster();
                 DriversMod.Warn("Could not read the driver roster (" + ex.Message + "). Starting empty.");
+                Quarantine(path, "could not be read");
+            }
+        }
+
+        /// <summary>Keep a copy of a roster file the loader could not use.</summary>
+        private static void Quarantine(string path, string why)
+        {
+            try
+            {
+                if (!File.Exists(path)) return;
+                string quarantine = path + ".unreadable";
+                File.Copy(path, quarantine, true);
+                DriversMod.Warn("The driver roster at " + path + " " + why + ". A copy " +
+                                "was kept at " + quarantine + "; starting empty.");
+            }
+            catch
+            {
+                DriversMod.Warn("The driver roster " + why + " and no backup copy could " +
+                                "be written. Starting empty.");
             }
         }
 
@@ -235,6 +271,11 @@ namespace Drivers
             // leak the player has no way to see, let alone undo.
             Employee employee = ResolveEmployee(guid);
             if (employee != null && record.OriginalDailyWage > 0f) SetWage(employee, record.OriginalDailyWage);
+
+            // Tear the trip down while the record still exists: once it is removed the
+            // engine never ticks this guid again, so a mid-trip fire would leave the van
+            // hidden forever and its claim held by a ghost.
+            DriveEngine.AbortTrip(record, employee);
 
             Current.Remove(guid);
             MarkDirty();

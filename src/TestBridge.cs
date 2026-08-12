@@ -47,6 +47,8 @@ namespace Drivers
         {
             if (Prefs.TestBridge == null || !Prefs.TestBridge.Value) return;
 
+            FollowTick();
+
             float now = Time.realtimeSinceStartup;
             if (now < _nextPoll) return;
             _nextPoll = now + PollSeconds;
@@ -129,7 +131,7 @@ namespace Drivers
                 case "load": return Load(Arg(words, 1));
                 case "loadstatus": return LoadStatus();
                 case "status": return Status();
-                case "parkvan": return ParkVan(Arg(words, 1));
+                case "parkvan": return ParkVan(Arg(words, 1), Arg(words, 2));
                 case "cargo": return Cargo(Arg(words, 1), Arg(words, 2));
                 case "vans": return Vans();
                 case "fixer": return FixerDialogue(Arg(words, 1));
@@ -200,8 +202,22 @@ namespace Drivers
                     catch (Exception ex) { return new List<string> { "  push threw: " + ex.Message }; }
                 }
                 case "drivestat": return DriveStat();
+                case "agentpath": return AgentPath();
+                case "follow": return Follow(Arg(words, 1));
                 case "drivestop": return DriveStop();
                 case "whatshere": return WhatsHere(Arg(words, 1), Arg(words, 2), Arg(words, 3));
+                case "quests": return Quests();
+                case "introquest": return IntroQuest(Arg(words, 1));
+                case "speed":
+                {
+                    string valueText = Arg(words, 1);
+                    if (valueText != null && float.TryParse(valueText,
+                            System.Globalization.NumberStyles.Float,
+                            System.Globalization.CultureInfo.InvariantCulture, out float mult))
+                        Prefs.DriveSpeedMultiplier.Value = mult;
+                    return new List<string> { "  DriveSpeedMultiplier=" +
+                        Prefs.DriveSpeedMultiplier.Value + " (effective " + Prefs.SpeedFactor() + ")" };
+                }
                 default:
                     return new List<string>
                     {
@@ -401,7 +417,7 @@ namespace Drivers
             return output;
         }
 
-        private static List<string> ParkVan(string bayText)
+        private static List<string> ParkVan(string bayText, string vanText = null)
         {
             var output = new List<string>();
             List<BayEntry> bays = BayIndex.All();
@@ -411,21 +427,33 @@ namespace Drivers
 
             BayEntry bay = bays[index];
 
+            // Optional second arg picks by the 'test vans' / 'driver vans' ordering
+            // (sorted by GUID); without it the first owned vehicle found is used.
             LandVehicle van = null;
-            var vehicles = UnityEngine.Object.FindObjectsOfType<LandVehicle>();
-            if (vehicles != null)
+            if (vanText != null && int.TryParse(vanText, out int vanIndex))
             {
-                for (int i = 0; i < vehicles.Length; i++)
+                var owned = DriveEngine.OwnedVehicles();
+                if (vanIndex < 0 || vanIndex >= owned.Count)
+                    return new List<string> { "  give a van index 0.." + Math.Max(0, owned.Count - 1) };
+                van = owned[vanIndex].Value;
+            }
+            else
+            {
+                var vehicles = UnityEngine.Object.FindObjectsOfType<LandVehicle>();
+                if (vehicles != null)
                 {
-                    LandVehicle v = vehicles[i];
-                    if (v == null) continue;
-                    try
+                    for (int i = 0; i < vehicles.Length; i++)
                     {
-                        if (v.IsPlayerOwned) { van = v; break; }
-                    }
-                    catch
-                    {
-                        // skip
+                        LandVehicle v = vehicles[i];
+                        if (v == null) continue;
+                        try
+                        {
+                            if (v.IsPlayerOwned) { van = v; break; }
+                        }
+                        catch
+                        {
+                            // skip
+                        }
                     }
                 }
             }
@@ -1759,11 +1787,153 @@ namespace Drivers
             return output;
         }
 
+        // ------------------------------------------------------------------ follow
+
+        private static bool _follow;
+        private static float _nextFollowAt;
+        private static float _followResolveAt;
+        private static LandVehicle _followVehicle;
+        private static Il2CppScheduleOne.PlayerScripts.PlayerMovement _followMovement;
+
+        /// <summary>Keep the local player teleported just behind the driving van so the
+        /// whole route runs under player-proximity physics - the observed case.</summary>
+        private static void FollowTick()
+        {
+            if (!_follow) return;
+            float now = Time.realtimeSinceStartup;
+            if (now < _nextFollowAt) return;
+            _nextFollowAt = now + 0.5f;
+            try
+            {
+                if (now > _followResolveAt)
+                {
+                    _followResolveAt = now + 2f;
+                    LandVehicle driving = null;
+                    LandVehicle firstOwned = null;
+                    foreach (var vehicle in UnityEngine.Object.FindObjectsOfType<LandVehicle>())
+                    {
+                        if (vehicle == null || !vehicle.IsPlayerOwned) continue;
+                        if (firstOwned == null) firstOwned = vehicle;
+                        try
+                        {
+                            var a = vehicle.Agent;
+                            if (a != null && a.AutoDriving) { driving = vehicle; break; }
+                            var rb = vehicle.Rb;
+                            if (driving == null && rb != null && rb.isKinematic &&
+                                !vehicle.IsPhysicallySimulated)
+                                driving = vehicle;   // mod glide leg
+                        }
+                        catch { }
+                    }
+                    _followVehicle = driving != null ? driving : firstOwned;
+                    if (_followMovement == null)
+                        _followMovement = UnityEngine.Object.FindObjectOfType<
+                            Il2CppScheduleOne.PlayerScripts.PlayerMovement>();
+                }
+
+                var v = _followVehicle;
+                if (v == null || _followMovement == null) return;
+                Vector3 target = v.transform.position -
+                                 v.transform.forward * 10f + Vector3.up * 1.5f;
+                _followMovement.Teleport(target, false);
+            }
+            catch
+            {
+                // test harness only - never let it take the frame down
+            }
+        }
+
+        private static List<string> Follow(string arg)
+        {
+            if (string.Equals(arg, "on", StringComparison.OrdinalIgnoreCase)) _follow = true;
+            else if (string.Equals(arg, "off", StringComparison.OrdinalIgnoreCase))
+            {
+                _follow = false;
+                _followVehicle = null;
+            }
+            return new List<string>
+            {
+                "  follow=" + _follow +
+                "  vehicle=" + (_followVehicle != null ? _followVehicle.VehicleName : "<none>"),
+            };
+        }
+
+        /// <summary>Dump the native agent's path geometry for whichever owned van is
+        /// agent-driving right now - shows where the game's A* actually routes it.</summary>
+        private static List<string> AgentPath()
+        {
+            var output = new List<string>();
+            try
+            {
+                LandVehicle target = null;
+                var vehicles = UnityEngine.Object.FindObjectsOfType<LandVehicle>();
+                if (vehicles != null)
+                {
+                    foreach (var vehicle in vehicles)
+                    {
+                        if (vehicle == null || !vehicle.IsPlayerOwned) continue;
+                        try
+                        {
+                            var a = vehicle.Agent;
+                            if (a != null && a.AutoDriving) { target = vehicle; break; }
+                            if (target == null && a != null && a.path != null) target = vehicle;
+                        }
+                        catch { }
+                    }
+                }
+                if (target == null)
+                    return new List<string> { "  no owned vehicle with an agent path" };
+
+                var agent = target.Agent;
+                var path = agent != null ? agent.path : null;
+                var points = path != null ? path.vectorPath : null;
+                Vector3 position = target.transform.position;
+                output.Add("  " + (target.VehicleName ?? "?") +
+                           "  pos=" + position.ToString("0") +
+                           "  auto=" + (agent != null && agent.AutoDriving) +
+                           "  pts=" + (points != null ? points.Count : -1));
+                if (points == null || points.Count == 0) return output;
+
+                // Nearest path point = where the agent thinks it is on its own path.
+                int nearest = 0;
+                float bestSqr = float.MaxValue;
+                for (int i = 0; i < points.Count; i++)
+                {
+                    float d = (points[i] - position).sqrMagnitude;
+                    if (d < bestSqr) { bestSqr = d; nearest = i; }
+                }
+                output.Add("  nearest path index=" + nearest +
+                           " at " + points[nearest].ToString("0") +
+                           " (" + Mathf.Sqrt(bestSqr).ToString("0.0") + " m away)");
+
+                // Full geometry, thinned to keep the dump readable.
+                int step = Mathf.Max(1, points.Count / 60);
+                for (int i = 0; i < points.Count; i += step)
+                {
+                    string mark = Mathf.Abs(i - nearest) < step ? "  <-- here" : "";
+                    output.Add("  [" + i + "] " + points[i].ToString("0.0") + mark);
+                }
+                if ((points.Count - 1) % step != 0)
+                    output.Add("  [" + (points.Count - 1) + "] " +
+                               points[points.Count - 1].ToString("0.0"));
+            }
+            catch (Exception ex)
+            {
+                output.Add("  agentpath threw: " + ex.Message);
+            }
+            return output;
+        }
+
         /// <summary>Colliders around a world point - what a van might be braking for.</summary>
         private static List<string> WhatsHere(string xText, string yText, string zText)
         {
-            if (!float.TryParse(xText, out float x) || !float.TryParse(yText, out float y) ||
-                !float.TryParse(zText, out float z))
+            // Invariant, like every other parser here - '.' decimals must work on
+            // comma-decimal locales.
+            var style = System.Globalization.NumberStyles.Float;
+            var inv = System.Globalization.CultureInfo.InvariantCulture;
+            if (!float.TryParse(xText, style, inv, out float x) ||
+                !float.TryParse(yText, style, inv, out float y) ||
+                !float.TryParse(zText, style, inv, out float z))
                 return new List<string> { "  usage: test whatshere <x> <y> <z>" };
 
             var output = new List<string>();
@@ -1799,6 +1969,75 @@ namespace Drivers
                 output.Add("  whatshere threw: " + ex.Message);
             }
             return output;
+        }
+
+        /// <summary>Every quest the game knows, with entry states - ours included.</summary>
+        private static List<string> Quests()
+        {
+            var output = new List<string>();
+            try
+            {
+                var quests = Il2CppScheduleOne.Quests.Quest.Quests;
+                if (quests == null) return new List<string> { "  no quest list" };
+                for (int i = 0; i < quests.Count; i++)
+                {
+                    var quest = quests[i];
+                    if (quest == null) continue;
+                    string line;
+                    try
+                    {
+                        line = "  " + i + ": '" + quest.GetQuestTitle() + "' state=" + quest.State +
+                               " tracked=" + quest.IsTracked + " guid=" + quest.GUID;
+                    }
+                    catch { line = "  " + i + ": <unreadable>"; }
+                    output.Add(line);
+
+                    try
+                    {
+                        var entries = quest.Entries;
+                        if (entries != null)
+                        {
+                            for (int e = 0; e < entries.Count; e++)
+                            {
+                                var entry = entries[e];
+                                if (entry == null) continue;
+                                output.Add("      entry " + e + ": '" + entry.Title +
+                                           "' state=" + entry.State);
+                            }
+                        }
+                    }
+                    catch { output.Add("      <entries unreadable>"); }
+                }
+                output.Add("  " + DriverIntroQuest.Describe(Roster.Current));
+            }
+            catch (Exception ex)
+            {
+                output.Add("  quests threw: " + ex.Message);
+            }
+            return output;
+        }
+
+        /// <summary>Intro quest control: 'test introquest' status, 'reset' to replay it,
+        /// 'deliver' to fake the delivered signal.</summary>
+        private static List<string> IntroQuest(string verb)
+        {
+            var roster = Roster.Current;
+            if (roster == null) return new List<string> { "  no roster" };
+            switch ((verb ?? "").ToLowerInvariant())
+            {
+                case "reset":
+                    roster.IntroStep = 0;
+                    roster.IntroDone = false;
+                    Roster.MarkDirty();
+                    Roster.Save();
+                    return new List<string> { "  intro quest progress reset (rebuilds on the " +
+                                              "next scene load; use test load to see it fresh)" };
+                case "deliver":
+                    DriverIntroQuest.NotifyDelivered();
+                    return new List<string> { "  delivered signal sent" };
+                default:
+                    return new List<string> { "  " + DriverIntroQuest.Describe(roster) };
+            }
         }
 
         /// <summary>End a probe drive so the next test's teleport-park is uncontested.</summary>

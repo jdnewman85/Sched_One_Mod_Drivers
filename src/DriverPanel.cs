@@ -225,11 +225,13 @@ namespace Drivers
                 {
                     record.ActiveRun = (record.ActiveRun + record.Runs.Count - 1) % record.Runs.Count;
                     Roster.MarkDirty();
+                    Roster.Save();
                 }
                 if (GUILayout.Button(">") && record.Runs.Count > 0)
                 {
                     record.ActiveRun = (record.ActiveRun + 1) % record.Runs.Count;
                     Roster.MarkDirty();
+                    Roster.Save();
                 }
                 DrawRunListButtons(record);
                 GUILayout.FlexibleSpace();

@@ -2,7 +2,7 @@
 using MelonLoader;
 using Drivers;
 
-[assembly: MelonInfo(typeof(DriversMod), "Drivers", "0.1.0", "jdnewman85")]
+[assembly: MelonInfo(typeof(DriversMod), "Drivers", "1.0.0", "jdnewman85")]
 [assembly: MelonGame("TVGS", "Schedule I")]
 [assembly: MelonColor(255, 235, 160, 60)]
 
@@ -59,6 +59,7 @@ namespace Drivers
             if (Prefs.PatchDriverIdentity.Value) DriverIdentity.Apply(HarmonyInstance);
             if (Prefs.PatchClipboard.Value) DriverConfigPanel.Apply(HarmonyInstance);
             if (Prefs.PatchDriverIdentity.Value) DeliveryAppDrivers.Apply(HarmonyInstance);
+            DriverIntroQuest.Apply(HarmonyInstance);
 
             LoggerInstance.Msg("Initialised. Patch groups: docks=" + Prefs.PatchDockPermissions.Value +
                                " guard=" + Prefs.PatchBehaviourGuard.Value +
@@ -72,7 +73,16 @@ namespace Drivers
 
             if (!string.Equals(sceneName, "Main", StringComparison.OrdinalIgnoreCase))
             {
-                // Menu. An unattended probe run needs someone to press Continue.
+                // Menu. Disarm the tick: left running here it resolves no employees, and
+                // after the 120 s missing-grace it would drop every driver record and
+                // save the emptied roster over the real one.
+                if (_rosterLoaded) Roster.Save();   // flush anything still marked dirty
+                _readyAt = 0f;
+                _rosterLoaded = false;
+                _probeQueued = false;
+                Net.ResetSceneState();
+
+                // An unattended probe run needs someone to press Continue.
                 if (Prefs.AutoLoadLastSave.Value && !_autoLoadDone)
                     _autoLoadAt = UnityEngine.Time.realtimeSinceStartup + 6f;
                 return;
@@ -93,6 +103,8 @@ namespace Drivers
             GameClock.ResetSceneState();
             RoadRoute.ResetSceneState();
             DriverMapMarker.ResetSceneState();
+            Net.ResetSceneState();
+            DriverIntroQuest.ResetSceneState();
 
             // The world is not fully spawned the instant the scene initialises; give the
             // property loaders a few seconds to place docks, vehicles and employees.
@@ -106,7 +118,12 @@ namespace Drivers
             }
         }
 
-        public override void OnApplicationQuit() => Roster.Save(force: true);
+        // Only force-save a roster that was actually loaded: quitting from the menu (or
+        // as a multiplayer client) must not write an empty file over a real one.
+        public override void OnApplicationQuit()
+        {
+            if (_rosterLoaded) Roster.Save(force: true);
+        }
 
         /// <summary>
         /// The mod's own output surface. The game's console takes input but has nowhere to
@@ -141,14 +158,18 @@ namespace Drivers
                 {
                     var manager = UnityEngine.Object.FindObjectOfType<
                         Il2CppScheduleOne.Persistence.LoadManager>();
-                    if (manager == null)
+                    var lastSave = Il2CppScheduleOne.Persistence.LoadManager.LastPlayedGame;
+                    if (manager == null || lastSave == null)
                     {
-                        Warn("AutoLoadLastSave: no LoadManager in the scene.");
+                        Warn("AutoLoadLastSave: no LoadManager or no last save.");
                     }
                     else
                     {
+                        // StartGame, not LoadLastSave: the latter silently no-ops from
+                        // the menu (measured; the TestBridge load verb exists because
+                        // of it).
                         Log("AutoLoadLastSave: loading your most recent save.");
-                        manager.LoadLastSave();
+                        manager.StartGame(lastSave, false, true);
                     }
                 }
                 catch (Exception ex)
@@ -177,6 +198,11 @@ namespace Drivers
             }
 
             if (_readyAt <= 0f || now < _readyAt) return;
+
+            // A joining multiplayer client owns none of this state - employees, vehicles
+            // and docks are all server-authoritative. The host's mod does the work;
+            // this instance stays idle (and never loads or saves a roster).
+            if (!Net.IsAuthority) return;
 
             if (!_rosterLoaded)
             {
@@ -216,6 +242,7 @@ namespace Drivers
                 // route against them.
                 DockTransitAccess.SyncOccupiedDocks();
                 DriverController.Tick(Roster.Current);
+                DriverIntroQuest.Tick(Roster.Current);
             }
             catch (Exception ex)
             {

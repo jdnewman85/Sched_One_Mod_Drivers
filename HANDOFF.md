@@ -19,7 +19,7 @@ world into the snapshot and executes the decided action.
 
 | File | What it is |
 | --- | --- |
-| `src/TripPlanner.cs` | The whole decision surface, pure and tested (138 tests) |
+| `src/TripPlanner.cs` | The whole decision surface, pure and tested (see tests/) |
 | `src/DriveEngine.cs` | Snapshot gathering, van claims, walk/unpark/drive/park actions |
 | `src/RoadRoute.cs` | Mod-side Dijkstra over the game's road-node graph |
 | `src/DriverMapMarker.cs` | Phone-map POI per driver while their van is en route |
@@ -114,8 +114,9 @@ charged at driving pace (`remaining metres / 7`, clamped 10-90 game-min), NOT th
 `TravelGameHours` allowance: the fraction-based version made a van one blocked corner from
 home vanish for five game hours, and the player read it as a bug. The full allowance remains
 the fallback when no route exists at all, when a bay is > `MaxBayToRoadMetres` from the
-network, when `VisibleDriving` is off, and for ride-along taxis (the player is notionally
-inside). Verified live, full round trip through the real trip machinery: 450 m outbound in
+network, and when `VisibleDriving` is off (ride-along taxis, which once always hid, now ride
+visibly with the player seated - see the Player taxi section). Verified live, full round
+trip through the real trip machinery: 450 m outbound in
 31 s, 270 m return (different one-way route), parked into the bay at both ends; a real
 stuck return leg was watched converting off-screen.
 
@@ -380,6 +381,31 @@ Both variants watched end-to-end in a live session (player faked into position w
 the van, and a `driver come` fetch between the two Docks Warehouse bays. The "already at that
 bay" reply to a repeated `driver taxi` doubles as the player-arrival check.
 
+**Ride-alongs now ride for real.** When the leg can be a visible drive, the player is
+seated as a passenger at departure (`Player.Local.EnterVehicle(vehicle, seat)` on the first
+free non-driver seat from `vehicle.Seats`; `TripState.PlayerRiding`) and let out by
+`EndVisibleDrive` (`Player.ExitVehicle(GetClosestExitPoint(...))`) wherever the drive ends -
+normal arrival, stall conversion, or abandonment. Three rules make it hold together:
+(1) the planner's "you are driving it" abort is exempted for `TaxiRequested && TaxiRideAlong`
+(`TripSnapshot.TaxiRideAlong`) - the seated passenger trips `CurrentPlayerOccupancy > 0`
+every tick and would otherwise cancel their own ride; (2) `TeleportPlayerBeside` skips
+players already within 30 m of the spot, so it only moves off-screen riders and
+mid-route-converted riders, never someone who just stepped out of the van; (3) a failed
+seat attempt (no free seat, API error) degrades to the old fiction - the visible drive
+continues and the player arrives by teleport. Verified live end-to-end: seated at the Barn,
+66 s fully physical drive (physSim=True the whole route - the player aboard IS the
+proximity), traffic-light stop honoured mid-route, let out on foot at the Docks bay
+(capsule seen at the spot), taxi cleared, paused run intact. A player seated in the van
+keeps every leg under real physics, so a ride-along is also the strongest live test of
+the native-driving stack. Test harness: `test follow on|off` teleports the player 10 m
+behind the driving van every 0.5 s (TestBridge.FollowTick) for player-close validation
+without a taxi.
+
+Known cosmetic gap: the driver NPC stays hidden during a ride-along (the mod hides the
+employee for every visible drive), so the driver's seat looks empty from the passenger
+seat. Seating the NPC visibly is untried (`AddNPCOccupant` exists; the hide has been the
+fiction since the first visible drives).
+
 ## Rule 6, bought with the panel: no GUILayout options in MelonLoader IMGUI
 
 `GUILayout.Width/MinWidth` construct a managed-side `GUILayoutOption` whose interop
@@ -474,19 +500,112 @@ locker assigned (the Bed row kept working in the driver panel) and daily wage pa
   several literals (junk glyphs in-game), and the game fonts lack some glyphs entirely.
   Everything user-facing is plain ASCII now; keep it that way.
 
-## Loose ends / future work
+## Native path hairpins at driveway joins (solved)
 
-- **Barn launch clips trees** (user-observed on the native drive): departing the Barn,
-  the van runs through roadside trees near the start. Suspects: the native path's
-  general-graph leg out of the barn lot cutting the tree line, or the first road
-  segment at (165,0,25)->(164,0,28) hugging vegetation. Levers: start the native
-  Navigate after placing the van on the road node (like the glide does) instead of
-  from the bay, or nudge the launch node one further along.
+The "Barn launch clips trees" bug (user-observed: the van fails to turn left onto the
+street, swings right/forward into the trees, sometimes beaches there with idle
+throttle) was neither speed nor steering. Dumping `agent.path.vectorPath` right after
+Navigate (`test agentpath`) showed the game's own A* path contains a **hairpin** at
+the driveway-to-road join: it crosses the street line at (149.8, 12.4), continues 7 m
+past it into the junction mouth at (152, 19), then doubles back ~180 degrees to rejoin
+the street at (136.8, 12.6). No car can drive that reversal; the agent overshoots the
+tip into the trees. A 12 km/h launch speed cap was tried first and did NOT fix it -
+the geometry is wrong at any speed.
+
+Fix (`DriveEngine.TrimPathHairpin`): after every Navigate, once the fresh path lands
+(`TrimPathPending`, retried each FrameTick until `path.vectorPath` exists and starts
+within 25 m of the van - the success callback proved unreliable, it only fires on
+termination as `Stopped`), scan the first 90 m for a direction reversal
+(dot(dirIn, dirOut) < -0.3 over 3-point windows), then widen the cut around the tip
+until entry/exit headings form a corner of at most ~95 degrees, then keep extending
+the exit until the path is locally straight - exiting mid-corner left the van hugging
+the outside of the bend aimed at the VMS board at (135, 15), where the obstacle logic
+halted the kinematic follower while the throttle PID maxed out (the throttle=1.0 /
+speed=0 pin signature 2 m past the splice). `vectorPath.RemoveRange` in place is safe;
+the follower re-reads it. Verified end-to-end: excision logs 23 points near (152,19),
+corner becomes (150,8)->(137,13), the van crosses the junction at (142,10) on the
+street line, no pin, no rescue, clean arrival at Docks.
+
+Related fix in the same round: a "legitimate wait" (throttle < 0.3, speed < 0.5) now
+only freezes the rescue clock for 75 s (`WaitingSince`); past that it is a beached
+agent, not a red light, and the glide takes over. Before this, a van beached with
+idle throttle waited forever.
+
+## The release round (1.0.0: quest, speed, multiplayer gating, recovery)
+
+- **Intro quest** (`DriverIntroQuest.cs`): five journal steps (hire, assign vehicle, set
+  run, settle in, first delivery). `Quest` is a plain MonoBehaviour and CAN be built at
+  runtime, but the recipe is exact (each rule bought with a live failure; S1API's source
+  confirmed the shape):
+  1. A runtime-added Quest has NULL in every serialized UnityEvent field - construct all
+     six (`onQuestBegin`, `onQuestEnd`, `onActiveState`, `onComplete`,
+     `onInitialComplete`, `onTrackChange`) or `InitializeQuest` NREs.
+  2. Never pass entry data to `InitializeQuest` - it grows entries from the array ON TOP
+     of any you made (measured: every step doubled). Hand-build the `QuestEntry`
+     children, `quest.Entries.Add` them, then call `InitializeQuest(title, desc,
+     EMPTY-array, guid)`.
+  3. A runtime quest also lacks the journal/icon/PoI prefab refs every scene quest
+     carries - borrowed from a donor (`CopyDonorCosmetics`, preferring a never-activated
+     stock quest whose `journalEntry` still points at the pristine prefab) or activation
+     throws "The Object you want to instantiate is null".
+  4. Entries without a `PoILocation` NRE in `CreateCompassElement` - prefix skips it for
+     our entries only (S1API guards the same method).
+  5. Do NOT patch `Quest.ShouldSave` (or, presumably, any ISaveable method): it is
+     called from native during boot and the detour crashed the process before the menu
+     - rule 1's family. The live quest therefore leaves ONE benign entry in the game's
+     Quests.json mirroring its state; unmatched entries are skipped on load (verified
+     with three present), and stale ones drop off at the next save.
+  All state changes use `network:false` (host only). Progress is measured from the
+  roster/world every second (steps only advance), persisted as `introStep`/`introDone`
+  in the roster JSON, quest object rebuilt from the counter after a reload. Step 5 fires
+  from `Park` on any non-taxi outbound arrival (`NotifyDelivered`). `test quests` dumps
+  every quest + entries; `test introquest [reset|deliver]` controls it.
+- **DriveSpeedMultiplier** (0.25-4, `Prefs.SpeedFactor()`): scales the glide (cruise,
+  corners, accel), the off-screen conversion pace (metres / (7 * factor)), and - in
+  realistic style - `VehicleAgent.KinematicModeSpeedMultiplier`, which turned out to be
+  a STATIC shared by every agent: it is scaled while any driver leg is agent-driven and
+  restored when the last ends (`ApplyAgentSpeedScale`/`RestoreAgentSpeedScale`), so at
+  factor 1 nothing is ever touched. Distant traffic paces along during a scaled leg -
+  accepted trade, documented in the pref text.
+- **Multiplayer gating** (`Net.cs`): `Il2CppFishNet.InstanceFinder.IsServer` is true for
+  solo and MP host; `IsClientOnly` marks a joiner. The whole roster tick, FrameTick,
+  panel key and dock sweep sit behind `Net.IsAuthority` (cached 5 s, exceptions default
+  to solo); a client logs one line and idles. `OnApplicationQuit` only force-saves a
+  roster that was actually loaded, and returning to the menu flushes dirty state.
+- **`driver go` no longer interrupts a live trip**: `SetEnabled(true)` called
+  `DriveEngine.Restart` unconditionally, and Restart is a hard interrupt - watched
+  cancelling a healthy mid-street drive and stranding the van ("the drive was called
+  off"). Now a go on an already-enabled, on-trip run just reports what the driver is
+  doing. A paused run also reports "my run is paused - 'driver go' starts it again"
+  instead of "no run set up" (`TripSnapshot.RunPaused`).
+- **Stranded-van recovery**: `driver come` now fetches a van that is in no bay at all
+  (quit mid-drive, abandoned borrow). Mechanism: an "anywhere" taxi -
+  `TaxiFrom = BayRef("*", 0)` (`DriveEngine.AnywhereBayCode`), the destination dock
+  stands in as the planner's source so preconditions resolve, and the new
+  `TripSnapshot.TaxiFromAnywhere` lets FromIdle depart without `VehicleAtSourceBay`.
+  `Unpark` only releases a bay whose occupant IS the departing van (the stand-in dock
+  must not lose its bridge). Explicit player command only - the "never draft a van the
+  player parked deliberately" rule stands.
+- **Roster quarantine**: a roster file with content that does not parse is copied to
+  `<save>.json.unreadable` before the mod starts empty - the quit-time force-save used
+  to overwrite the evidence.
+- **Threshold hint**: a part-loaded van untouched for 5 min (`CargoStallHintSeconds`)
+  gets "- nothing new loaded for a while; if the van is full, lower my threshold".
+- **Mono compat evaluated and deferred**: ~160 Il2Cpp-prefixed references plus 56
+  interop-only API uses; `.Pointer`-keyed dictionaries (claims, bridges, caches) would
+  need an identity redesign; MelonLoader Mono needs a different TFM and direct
+  Assembly-CSharp refs; the alternate branch is not installed to test against. README
+  states IL2CPP-only.
+- Version 1.0.0 (MelonInfo + csproj), LICENSE (MIT), CHANGELOG.md added. The tests
+  print their own count; do not quote it here, it goes stale.
+
+## Loose ends / future work
 - **Native Navigate fails toward the Barn road node (165,0,25)** from everywhere,
   while the opposite direction works - those legs run on the glide. Untried levers:
   endAtRoad=true, lot-entry target, different terminal node.
 - **Panel click-through**: mouse look still receives input while the panel is open.
-- **Multiplayer**: untested throughout. Spawn hooks are server-side; a client-only host has
-  never been tried.
+- **Multiplayer**: host-side gating is in and a client instance idles cleanly, but a
+  real two-player session has never been run. The README says experimental.
 - **Fixer FINALIZE text**: quotes the stock Handler fee/wage; accurate at default prefs,
   cosmetically wrong if `DriverDailyWage` is changed.
+- **Mono / alternate branch**: deferred, see the release round notes.

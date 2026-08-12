@@ -157,6 +157,12 @@ namespace Drivers
         /// <summary>Drivers carried over from a v1 file, whose runs could not be migrated.</summary>
         public int MigratedFromV1;
 
+        /// <summary>How many introductory-quest steps this save has completed (never regresses).</summary>
+        public int IntroStep;
+
+        /// <summary>The introductory quest has been finished (or was finished before) on this save.</summary>
+        public bool IntroDone;
+
         public DriverRecord Find(string employeeGuid)
         {
             if (string.IsNullOrEmpty(employeeGuid) || Drivers == null) return null;
@@ -180,7 +186,10 @@ namespace Drivers
         public string ToJson()
         {
             var sb = new StringBuilder();
-            sb.Append("{\"version\":").Append(CurrentVersion).Append(",\"drivers\":[");
+            sb.Append("{\"version\":").Append(CurrentVersion)
+              .Append(",\"introStep\":").Append(IntroStep.ToString(CultureInfo.InvariantCulture))
+              .Append(",\"introDone\":").Append(IntroDone ? "true" : "false")
+              .Append(",\"drivers\":[");
             bool first = true;
             foreach (DriverRecord d in Drivers)
             {
@@ -222,6 +231,8 @@ namespace Drivers
             if (root == null) return roster;
 
             int version = AsInt(Value(root, "version"), 1);
+            roster.IntroStep = AsInt(Value(root, "introStep"), 0);
+            roster.IntroDone = MiniJson.GetBool(root, "introDone");
             List<object> drivers = MiniJson.GetArray(root, "drivers");
             if (drivers == null) return roster;
 

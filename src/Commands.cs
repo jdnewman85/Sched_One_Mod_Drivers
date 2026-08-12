@@ -301,6 +301,28 @@ namespace Drivers
                 return;
             }
 
+            // 'driver go' with any trip underway must not touch it: Restart is a hard
+            // interrupt (it tears down an in-flight leg for taxis and fault recovery),
+            // and calling it on a healthy mid-street drive was watched cancelling the
+            // leg and stranding the van. This includes a live TAXI - its run is paused,
+            // and the advertised "driver go to resume after" would otherwise cancel the
+            // very ride it refers to. Enable the run now; it resumes when the trip ends.
+            if (enabled && DriveEngine.IsOnTrip(record.EmployeeGuid))
+            {
+                bool taxiActive = record.TaxiTarget.IsSet;
+                if (!run.Enabled)
+                {
+                    run.Enabled = true;
+                    Roster.MarkDirty();
+                    Roster.Save();
+                }
+                Say(taxiActive
+                    ? record.DisplayName + " finishes the taxi first - the run resumes after it."
+                    : record.DisplayName + " is already on it: " +
+                      DriveEngine.Describe(record.EmployeeGuid));
+                return;
+            }
+
             run.Enabled = enabled;
             if (enabled) DriveEngine.Restart(record.EmployeeGuid);
             Roster.MarkDirty();
@@ -601,18 +623,18 @@ namespace Drivers
                 return;
             }
 
+            // A van in a bay is collected from that bay. A van anywhere else - left
+            // mid-street by an interrupted drive, or abandoned after a borrow - is
+            // fetched from where it stands: the player asked, so this is not the
+            // forbidden "draft a van the player parked deliberately" case.
             BayEntry from = BayOf(van);
-            if (from == null)
-            {
-                Say("Their van (" + SafeVanName(van) + ") is not parked in a loading bay.");
-                return;
-            }
+            bool fetchInPlace = from == null;
 
             BayEntry target = null;
             float best = float.MaxValue;
             foreach (BayEntry bay in bays)
             {
-                if (bay.Ref.Equals(from.Ref)) continue;
+                if (from != null && bay.Ref.Equals(from.Ref)) continue;
                 try
                 {
                     var lot = bay.Dock.Parking;
@@ -637,6 +659,14 @@ namespace Drivers
                 return;
             }
 
+            if (fetchInPlace)
+            {
+                StartTaxiFromAnywhere(record, target,
+                    record.DisplayName + " is fetching the " + SafeVanName(van) +
+                    " from where it stands and bringing it to " + target.Label + ".");
+                return;
+            }
+
             StartTaxi(record, from, target, rideAlong: false,
                 record.DisplayName + " is bringing the " + SafeVanName(van) + " from " +
                 from.Label + " to " + target.Label + ".");
@@ -644,6 +674,37 @@ namespace Drivers
 
         private static void StartTaxi(DriverRecord record, BayEntry from, BayEntry target,
                                       bool rideAlong, string message)
+        {
+            WarnIfTripInterrupted(record);
+            PauseRunForTaxi(record);
+            record.TaxiFrom = from.Ref;
+            record.TaxiTarget = target.Ref;
+            record.TaxiRideAlong = rideAlong;
+            DriveEngine.Restart(record.EmployeeGuid);
+            Say(message);
+        }
+
+        /// <summary>The stranded-van recovery: collect the van wherever it stands.</summary>
+        private static void StartTaxiFromAnywhere(DriverRecord record, BayEntry target, string message)
+        {
+            WarnIfTripInterrupted(record);
+            PauseRunForTaxi(record);
+            record.TaxiFrom = new BayRef(DriveEngine.AnywhereBayCode, 0);
+            record.TaxiTarget = target.Ref;
+            record.TaxiRideAlong = false;
+            DriveEngine.Restart(record.EmployeeGuid);
+            Say(message);
+        }
+
+        /// <summary>A taxi request wins over a trip in progress - but say so, out loud,
+        /// rather than silently calling off a delivery leg with cargo aboard.</summary>
+        private static void WarnIfTripInterrupted(DriverRecord record)
+        {
+            if (DriveEngine.IsOnTrip(record.EmployeeGuid))
+                Say("Their current trip is called off - the taxi comes first.");
+        }
+
+        private static void PauseRunForTaxi(DriverRecord record)
         {
             DriverRun active = record.CurrentRun();
             if (active != null && active.Enabled)
@@ -653,12 +714,6 @@ namespace Drivers
                 Roster.Save();
                 Say("Their run is paused - 'driver go" + IndexSuffix(record) + "' to resume it after.");
             }
-
-            record.TaxiFrom = from.Ref;
-            record.TaxiTarget = target.Ref;
-            record.TaxiRideAlong = rideAlong;
-            DriveEngine.Restart(record.EmployeeGuid);
-            Say(message);
         }
 
         private static Vector3? PlayerPosition()

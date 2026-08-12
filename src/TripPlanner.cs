@@ -62,6 +62,10 @@ namespace Drivers
     public struct TripSnapshot
     {
         public bool RouteConfigured;
+
+        /// <summary>A complete run exists but is switched off - reported as paused, not absent.</summary>
+        public bool RunPaused;
+
         public bool SourceBayResolved;
         public bool DestBayResolved;
 
@@ -136,6 +140,17 @@ namespace Drivers
         /// </summary>
         public bool TaxiRequested;
 
+        /// <summary>The taxi carries the player - being inside the van is the point.</summary>
+        public bool TaxiRideAlong;
+
+        /// <summary>
+        /// The taxi collects the van from wherever it stands rather than from a bay - the
+        /// recovery for a van left mid-street (a drive interrupted by a quit, a borrow the
+        /// player abandoned). Only ever set for an explicit player request, so the "never
+        /// fetch a van the player may have parked deliberately" rule still holds.
+        /// </summary>
+        public bool TaxiFromAnywhere;
+
         /// <summary>The driver NPC is standing close enough to the van to take the wheel.</summary>
         public bool DriverBesideVehicle;
 
@@ -167,6 +182,9 @@ namespace Drivers
     {
         public const float UnloadStallSeconds = 180f;
         public const float DriveTimeoutSeconds = 240f;
+
+        /// <summary>A part-loaded van untouched this long earns the lower-your-threshold hint.</summary>
+        public const float CargoStallHintSeconds = 300f;
 
         /// <summary>
         /// Minimum gap between path requests. <c>AutoDriving</c> flickers false between ticks,
@@ -210,7 +228,9 @@ namespace Drivers
 
             if (!s.RouteConfigured || !s.SourceBayResolved || !s.DestBayResolved)
                 return new TripDecision(TripPhase.Idle, TripAction.Abort,
-                    !s.RouteConfigured ? "no run set up"
+                    !s.RouteConfigured
+                        ? (s.RunPaused ? "my run is paused - 'driver go' starts it again"
+                                       : "no run set up")
                         : !s.SourceBayResolved ? "source bay no longer exists"
                         : "destination bay no longer exists");
 
@@ -222,8 +242,9 @@ namespace Drivers
                 return new TripDecision(TripPhase.Idle, TripAction.Abort,
                     "my assigned van no longer exists - pick another on my clipboard");
 
-            // Never fight the player for their own van.
-            if (s.PlayerInVehicle)
+            // Never fight the player for their own van - unless they are the taxi
+            // passenger, in which case being inside is the whole point.
+            if (s.PlayerInVehicle && !(s.TaxiRequested && s.TaxiRideAlong))
                 return new TripDecision(TripPhase.Idle, TripAction.Abort, "you are driving it");
 
             if (s.ConsecutiveFailures >= MaxConsecutiveFailures)
@@ -265,6 +286,27 @@ namespace Drivers
         /// </summary>
         private static TripDecision FromIdle(TripSnapshot s)
         {
+            // A taxi decides first, before any cargo row: its snapshot bays are the
+            // taxi's own, and a LOADED van being fetched must never read "at the
+            // destination with cargo" and detour into an Unloading it can never leave
+            // (the synthetic run has no real return leg). It sets off from its pickup
+            // bay, or - for the stranded-van recovery - from wherever the van stands;
+            // a delivery still has right of way over the destination.
+            if (s.TaxiRequested)
+            {
+                if (s.VehicleAtSourceBay || s.TaxiFromAnywhere)
+                {
+                    if (s.DestBayDeliveryActive)
+                        return new TripDecision(TripPhase.Idle, TripAction.Wait,
+                            "taxi - a delivery is using that bay, waiting for it to clear");
+                    return new TripDecision(TripPhase.WalkingToVan, TripAction.WalkToVehicle,
+                        "taxi - setting off");
+                }
+                return new TripDecision(TripPhase.Idle, TripAction.Wait,
+                    "taxi - the van is not at its pickup bay any more; " +
+                    "bring it back or cancel with 'driver stop'");
+            }
+
             // A run acts on the assigned van only where it belongs: at one of the run's two
             // bays. Anywhere else - the player borrowed it, a trip died on the street - the
             // driver reports and holds rather than fetching it from across the map. The
@@ -278,16 +320,6 @@ namespace Drivers
 
             if (s.VehicleAtSourceBay)
             {
-                // A taxi departs on request, not on cargo - but a delivery still has right of
-                // way over the destination.
-                if (s.TaxiRequested)
-                {
-                    if (s.DestBayDeliveryActive)
-                        return new TripDecision(TripPhase.Idle, TripAction.Wait,
-                            "taxi - a delivery is using that bay, waiting for it to clear");
-                    return new TripDecision(TripPhase.WalkingToVan, TripAction.WalkToVehicle,
-                        "taxi - setting off");
-                }
 
                 // A delivery has right of way over the bay the van is sitting in. With cargo
                 // aboard the trip is simply taken early; an empty van has nowhere useful to
@@ -311,6 +343,12 @@ namespace Drivers
                     why += " - a delivery wants this bay";
                 else if (!s.SourceHandlerRouteExists)
                     why += " - no handler has a route loading this bay";
+                else if (s.CargoUnits >= 1 && s.SecondsSinceCargoChanged > CargoStallHintSeconds)
+                    // A part-loaded van nothing has touched in minutes usually means the
+                    // threshold is set above what the handlers can supply (van full, shelf
+                    // empty). Only a hint - the driver keeps waiting, as configured.
+                    why += " - nothing new loaded for a while; if the van is full, " +
+                           "lower my threshold";
                 return new TripDecision(TripPhase.Idle, TripAction.Wait, why);
             }
 
@@ -365,8 +403,11 @@ namespace Drivers
 
             if (s.VisibleDriveActive)
             {
+                // Arrival goes through FromArriving, never straight to Park: its rows
+                // are where deliveries keep right of way and free spots are checked -
+                // a direct Park on the arrival tick was sidestepping both.
                 if (s.VisibleDriveArrived)
-                    return new TripDecision(arriving, TripAction.Park, "arrived");
+                    return FromArriving(s, outbound);
 
                 // A blocked road must not strand the trip: give up on the show and finish
                 // the leg off-screen. The engine treats Drive-while-visibly-driving as that
@@ -381,7 +422,7 @@ namespace Drivers
             }
 
             if (s.TransitMinutesElapsed >= s.TransitMinutesTotal)
-                return new TripDecision(arriving, TripAction.Park, "arrived");
+                return FromArriving(s, outbound);
 
             // Coarse buckets, deliberately: this reason is logged on change, and a countdown
             // that ticks every game-minute writes a log line every real second.

@@ -81,6 +81,14 @@ namespace Drivers
             return n < 0 ? float.MaxValue : Vector3.Distance(point, _pos[n]);
         }
 
+        /// <summary>The nearest road node's position, for stashing things somewhere sane.</summary>
+        internal static Vector3? NearestNodePosition(Vector3 point)
+        {
+            if (!Build()) return null;
+            int n = Nearest(point);
+            return n < 0 ? (Vector3?)null : _pos[n];
+        }
+
         /// <summary>One-line description of what was indexed, for probes and logs.</summary>
         internal static string Describe()
         {

@@ -48,6 +48,16 @@ namespace Drivers
             /// leg is aborted mid-transit.</summary>
             public BayRef DepartedBay;
 
+            /// <summary>
+            /// The run's two ends, pinned when the trip left Idle. Mid-trip run edits
+            /// (panel arrows, 'driver addrun', clipboard picks) must not retarget an
+            /// in-flight leg: a pending Park against a swapped destination aligned the
+            /// van into a bay it never drove to. The live run is re-read once the trip
+            /// is back at rest.
+            /// </summary>
+            public BayRef TripSource;
+            public BayRef TripDest;
+
             /// <summary>Next time the unloading driver's position is checked.</summary>
             public float NextKeepBesideAt;
 
@@ -93,6 +103,21 @@ namespace Drivers
             /// <summary>The native navigation callback reported failure - fall back now.</summary>
             public bool NativeNavFailed;
 
+            /// <summary>When a deliberate agent wait (throttle idle) began.</summary>
+            public float WaitingSince;
+
+            /// <summary>A freshly computed native path is awaiting hairpin surgery.</summary>
+            public bool TrimPathPending;
+
+            /// <summary>The local player is seated in the van for a ride-along taxi.</summary>
+            public bool PlayerRiding;
+
+            /// <summary>A TestBridge probe drive: glide only. The realistic-style
+            /// re-handoff to the native agent is minded by WatchAgentDrive, which only
+            /// runs for real drivers - a probe that handed off was watched freezing
+            /// mid-route with nothing to rescue it.</summary>
+            public bool ProbeDrive;
+
             /// <summary>This leg is physically driven along the road network.</summary>
             public bool VisibleDrive;
 
@@ -125,6 +150,16 @@ namespace Drivers
         /// Veeper.
         /// </summary>
         private static readonly Dictionary<IntPtr, string> Claims = new Dictionary<IntPtr, string>();
+
+        /// <summary>
+        /// TaxiFrom property code meaning "collect the van from wherever it stands" -
+        /// the stranded-van recovery. Never a real property code (the game's are all
+        /// alphanumeric), and never persisted (taxis are not serialized).
+        /// </summary>
+        internal const string AnywhereBayCode = "*";
+
+        internal static bool IsAnywhere(BayRef bay)
+            => string.Equals(bay.PropertyCode, AnywhereBayCode, StringComparison.Ordinal);
 
         private const float CooldownSeconds = 5f;
 
@@ -168,6 +203,13 @@ namespace Drivers
             _nextVehicleScanAt = 0f;
             _handlerRouteDocks.Clear();
             _handlerRoutesBuiltAt = float.NegativeInfinity;
+
+            // A scene change mid-leg must not leave the global agent pace scaled.
+            if (_agentSpeedBase >= 0f)
+            {
+                try { VehicleAgent.KinematicModeSpeedMultiplier = _agentSpeedBase; } catch { }
+                _agentSpeedBase = -1f;
+            }
         }
 
         /// <summary>True while this driver is mid-trip, so the game does not re-task them.</summary>
@@ -290,13 +332,79 @@ namespace Drivers
             return "arrives ~" + GameClock.Clock(arrival) + " (" + leftText + ")";
         }
 
-        /// <summary>Clear a fault so a stopped driver can be told to try again.</summary>
+        /// <summary>
+        /// Clear a fault so a stopped driver can be told to try again. An in-flight leg
+        /// is restored first - forcing Idle over a hidden or driving van would strand it,
+        /// because the restore ladder only runs off a planner abort and Idle never aborts.
+        /// </summary>
         internal static void Restart(string employeeGuid)
         {
             if (!States.TryGetValue(employeeGuid, out TripState s)) return;
+
+            if (s.Hidden || s.VisibleDrive)
+            {
+                DriverRecord record = Roster.Current.Find(employeeGuid);
+                Employee employee = Roster.ResolveEmployee(employeeGuid);
+                LandVehicle vehicle = IsAlive(s.Vehicle) ? s.Vehicle : null;
+                if (record != null)
+                {
+                    if (s.Hidden) RestoreFromTransit(record, employee, vehicle, s);
+                    if (s.VisibleDrive) AbandonVisibleDrive(record, employee, vehicle, s);
+                }
+            }
+
             s.Failures = 0;
             s.Phase = TripPhase.Idle;
             s.CooldownUntil = 0f;
+        }
+
+        /// <summary>
+        /// Full teardown when a driver stops existing for the engine (fired, or their
+        /// record orphan-dropped): restore any in-flight leg, then forget the trip state,
+        /// the vehicle claim, and the map marker. Without this a mid-trip fire left the
+        /// van invisible in the sky and its claim held by a ghost forever.
+        /// </summary>
+        internal static void AbortTrip(DriverRecord record, Employee employee)
+        {
+            if (record == null) return;
+            string guid = record.EmployeeGuid;
+            try
+            {
+                if (States.TryGetValue(guid, out TripState s))
+                {
+                    LandVehicle vehicle = IsAlive(s.Vehicle) ? s.Vehicle : null;
+                    if (s.Hidden) RestoreFromTransit(record, employee, vehicle, s);
+
+                    // This state is about to be forgotten, so "will retry" is a lie
+                    // here: if the polished restore failed, fall back to the crudest
+                    // one that cannot miss - visible again, exactly where it was
+                    // stashed - rather than remove the record of an invisible van.
+                    if (s.Hidden && vehicle != null)
+                    {
+                        try
+                        {
+                            vehicle.SetTransform(s.StashedFrom, vehicle.transform.rotation);
+                            SetHidden(vehicle, employee, false);
+                            Unstash(vehicle, s);
+                            s.Hidden = false;
+                        }
+                        catch (Exception ex)
+                        {
+                            DriversMod.Warn("A fired driver's van could not be restored: " +
+                                            ex.Message);
+                        }
+                    }
+
+                    if (s.VisibleDrive) AbandonVisibleDrive(record, employee, vehicle, s);
+                    States.Remove(guid);
+                }
+                ReleaseClaimBy(guid);
+                DriverMapMarker.Hide(guid);
+            }
+            catch (Exception ex)
+            {
+                DriversMod.Verbose("Trip teardown failed: " + ex.Message);
+            }
         }
 
         // ------------------------------------------------------------------ tick
@@ -308,8 +416,25 @@ namespace Drivers
             DriverRun run = record.CurrentRun();
             if (run == null || !run.Enabled || !run.IsComplete)
             {
-                if (!record.AdvanceRun()) run = null;
-                else run = record.CurrentRun();
+                // Only switch runs at rest. Advancing mid-phase retargets the in-flight
+                // leg - the pending Park would align the van into the NEW run's
+                // destination, a bay it never drove to. Held here, the planner sees the
+                // stopped run, aborts, restores the van, and the switch happens next tick.
+                if (state.Phase == TripPhase.Idle || state.Phase == TripPhase.Faulted)
+                {
+                    int before = record.ActiveRun;
+                    if (!record.AdvanceRun()) run = null;
+                    else
+                    {
+                        run = record.CurrentRun();
+                        if (record.ActiveRun != before)
+                        {
+                            // ActiveRun is saved state like any other roster mutation.
+                            Roster.MarkDirty();
+                            Roster.Save();
+                        }
+                    }
+                }
             }
 
             // A taxi is a synthetic one-shot run from wherever the van stood when it was
@@ -326,13 +451,41 @@ namespace Drivers
                 };
             }
 
-            LoadingDock source = run != null ? BayIndex.Resolve(run.Source) : null;
+            // At rest the live run decides; once a trip is underway its two ends are
+            // pinned, so editing the runs mid-flight cannot retarget the leg.
+            bool atRest = state.Phase == TripPhase.Idle || state.Phase == TripPhase.Faulted;
+            if (atRest)
+            {
+                state.TripSource = run != null ? run.Source : default;
+                state.TripDest = run != null ? run.Destination : default;
+            }
+            else if (run != null && state.TripSource.IsSet && state.TripDest.IsSet &&
+                     (!run.Source.Equals(state.TripSource) || !run.Destination.Equals(state.TripDest)))
+            {
+                run = new DriverRun
+                {
+                    Source = state.TripSource,
+                    Destination = state.TripDest,
+                    DepartThreshold = run.DepartThreshold,
+                    ReturnThreshold = run.ReturnThreshold,
+                    Enabled = run.Enabled,
+                };
+            }
+
             LoadingDock destination = run != null ? BayIndex.Resolve(run.Destination) : null;
+            // The anywhere-taxi has no source bay; the destination stands in so the
+            // planner's "source resolved" precondition holds. Departure comes from the
+            // TaxiFromAnywhere flag, never from the van reading as parked there.
+            bool anywhereTaxi = taxi && IsAnywhere(record.TaxiFrom);
+            LoadingDock source = anywhereTaxi ? destination
+                : run != null ? BayIndex.Resolve(run.Source) : null;
             LandVehicle vehicle = PickVehicle(state, record);
-            if (!TryClaim(record, ref vehicle, state)) return;
+            if (!TryClaim(record, ref vehicle, state, hasWork: run != null)) return;
 
             TripSnapshot snapshot = Snapshot(record, employee, run, source, destination, vehicle, state);
             snapshot.TaxiRequested = taxi;
+            snapshot.TaxiRideAlong = taxi && record.TaxiRideAlong;
+            snapshot.TaxiFromAnywhere = anywhereTaxi;
             TripDecision decision = TripPlanner.Next(state.Phase, snapshot);
 
             if (decision.Phase != state.Phase)
@@ -400,6 +553,7 @@ namespace Drivers
             if (state.VisibleDrive && vehicle != null)
             {
                 MeasureSpeed(vehicle, state);
+
                 if (state.AgentDriving && state.NativeNavFailed)
                 {
                     DriversMod.Verbose("Native navigation failed - the glide takes over.");
@@ -483,7 +637,8 @@ namespace Drivers
         /// is told so and stands down; the claim is released the moment the winner goes idle,
         /// so a van is never locked to someone who has stopped using it.
         /// </summary>
-        private static bool TryClaim(DriverRecord record, ref LandVehicle vehicle, TripState state)
+        private static bool TryClaim(DriverRecord record, ref LandVehicle vehicle, TripState state,
+                                     bool hasWork)
         {
             ReleaseStaleClaims();
 
@@ -507,8 +662,10 @@ namespace Drivers
             }
 
             // Only take a van when we are actually going to do something with it; idling
-            // drivers must not hoard the only vehicle on the property.
-            if (state.Phase == TripPhase.Idle && CargoUnits(vehicle) < 1) return true;
+            // drivers must not hoard the only vehicle on the property. "Something to do"
+            // needs a run (or taxi) AND cargo aboard - a driver whose run is paused was
+            // observed re-claiming a loaded van every tick, keeping it from anyone else.
+            if (state.Phase == TripPhase.Idle && (!hasWork || CargoUnits(vehicle) < 1)) return true;
 
             ReleaseClaimBy(record.EmployeeGuid);
             Claims[key] = record.EmployeeGuid;
@@ -564,7 +721,10 @@ namespace Drivers
         {
             var s = new TripSnapshot
             {
+                // RunPaused must come from the record: the tick nulls `run` when no
+                // enabled run exists, so asking the run itself could never say "paused".
                 RouteConfigured = run != null && run.IsComplete && run.Enabled,
+                RunPaused = (run == null || !run.Enabled) && AnyCompleteRun(record),
                 SourceBayResolved = source != null,
                 DestBayResolved = destination != null,
                 // Assigned = a van was chosen at all; Exists = it resolved to a live one.
@@ -682,6 +842,19 @@ namespace Drivers
             s.SecondsSinceProgress = state.BestDistanceAt > 0f ? Now - state.BestDistanceAt : 0f;
 
             return s;
+        }
+
+        /// <summary>The driver has at least one fully specified run, enabled or not.</summary>
+        private static bool AnyCompleteRun(DriverRecord record)
+        {
+            var runs = record != null ? record.Runs : null;
+            if (runs == null) return false;
+            for (int i = 0; i < runs.Count; i++)
+            {
+                DriverRun candidate = runs[i];
+                if (candidate != null && candidate.IsComplete) return true;
+            }
+            return false;
         }
 
         /// <summary>
@@ -864,8 +1037,12 @@ namespace Drivers
             {
                 LoadingDock leaving = state.Phase == TripPhase.Departing ? source : destination;
 
-                // Stop the bay advertising a van that is about to drive off.
-                if (leaving != null) DockTransitAccess.ReleaseBay(leaving);
+                // Stop the bay advertising a van that is about to drive off. Only when the
+                // van actually is that bay's occupant: an anywhere-taxi passes the
+                // destination in as its stand-in source, and releasing a bay the van never
+                // stood in would tear down another vehicle's bridge.
+                if (leaving != null && DockTransitAccess.Occupant(leaving) == vehicle)
+                    DockTransitAccess.ReleaseBay(leaving);
 
                 // A handler already walking over holds a lock on the slot it reserved; once
                 // the van leaves, that lock has no owner on site and blocks the slot for the
@@ -937,10 +1114,11 @@ namespace Drivers
                     // five game hours (seen live, and it read as a bug).
                     EndVisibleDrive(vehicle, employee, state);
                     float remaining = Vector3.Distance(vehicle.transform.position, state.Target);
+                    float pace = 7f * Prefs.SpeedFactor();
                     state.TransitStartMinutes = GameClock.TotalMinutes();
                     state.TransitTotalMinutes = taxi
-                        ? Mathf.Clamp(remaining / 7f, 5f, 60f)
-                        : Mathf.Clamp(remaining / 7f, 10f, 90f);
+                        ? Mathf.Clamp(remaining / pace, 5f, 60f)
+                        : Mathf.Clamp(remaining / pace, 10f, 90f);
                     SetHidden(vehicle, employee, true);
                     Stash(vehicle, state);
                     state.Hidden = true;
@@ -951,11 +1129,16 @@ namespace Drivers
                     return;
                 }
 
-                // A ride-along taxi stays a timed absence: the player is notionally inside
-                // the van, and watching it drive away without them breaks the fiction.
-                bool wantVisible = Prefs.VisibleDriving.Value && !(taxi && record.TaxiRideAlong);
+                // A ride-along taxi rides for real when the drive can be shown: the
+                // player is seated in the van and arrives with it. Only when no visible
+                // drive is possible does it stay a timed absence with the arrival teleport.
+                bool wantVisible = Prefs.VisibleDriving.Value;
                 if (wantVisible && TryBeginVisibleDrive(record, employee, vehicle, target, state))
+                {
+                    if (taxi && record.TaxiRideAlong)
+                        SeatPlayerInVan(vehicle, state);
                     return;
+                }
 
                 // Journeys run on the game clock, like the game's own deliveries. With
                 // visible driving on, an off-screen leg only happens when no road route
@@ -965,12 +1148,13 @@ namespace Drivers
                 // TravelGameHours keeps its meaning as the player's chosen trip length.
                 state.TransitStartMinutes = GameClock.TotalMinutes();
                 float directMetres = Vector3.Distance(vehicle.transform.position, state.Target);
+                float drivePace = 7f * Prefs.SpeedFactor();
                 state.TransitTotalMinutes = taxi
                     ? (Prefs.VisibleDriving.Value
-                        ? Mathf.Clamp(directMetres / 7f, 5f, 60f)
+                        ? Mathf.Clamp(directMetres / drivePace, 5f, 60f)
                         : Mathf.Max(1f, Prefs.TaxiGameMinutes.Value))
                     : (Prefs.VisibleDriving.Value
-                        ? Mathf.Clamp(directMetres / 7f, 5f, 90f)
+                        ? Mathf.Clamp(directMetres / drivePace, 5f, 90f)
                         : Mathf.Max(1f, Prefs.TravelGameHours.Value * 60f));
 
                 SetHidden(vehicle, employee, true);
@@ -1068,10 +1252,21 @@ namespace Drivers
         internal static bool BeginProbeDrive(LandVehicle vehicle, List<Vector3> route)
         {
             if (vehicle == null || route == null || route.Count < 2) return false;
+
+            // The probe plays by the same claim rules as drivers - two steering sources
+            // on one van overwrite each other's transforms every frame.
+            if (Claims.TryGetValue(vehicle.Pointer, out string owner) &&
+                !string.Equals(owner, "__probe__", StringComparison.OrdinalIgnoreCase))
+                return false;
+
             TripState state = StateFor("__probe__");
             state.Vehicle = vehicle;
+            state.ProbeDrive = true;
             state.Route = route;
             state.RouteLength = RoadRoute.Length(route);
+            Claims[vehicle.Pointer] = "__probe__";
+            // A non-Idle phase keeps ReleaseStaleClaims from freeing the claim mid-probe.
+            state.Phase = TripPhase.DrivingToDest;
             ArmDrive(vehicle, state);
             state.VisibleDrive = true;
             return true;
@@ -1082,6 +1277,7 @@ namespace Drivers
             if (!States.TryGetValue("__probe__", out TripState state)) return;
             EndVisibleDrive(IsAlive(state.Vehicle) ? state.Vehicle : null, null, state);
             States.Remove("__probe__");
+            ReleaseClaimBy("__probe__");
         }
 
         /// <summary>
@@ -1129,6 +1325,53 @@ namespace Drivers
                string.Equals(Prefs.DrivingStyle.Value, "realistic",
                              StringComparison.OrdinalIgnoreCase);
 
+        /// <summary>
+        /// The game's kinematic driving pace knob is a single static, shared by every
+        /// vehicle agent, so the speed preference is applied while any driver leg is
+        /// being agent-driven and restored when the last one ends. At the default
+        /// multiplier of 1 nothing is ever touched. Distant traffic sharing the road
+        /// during a scaled leg paces along with it - the trade for not fighting the
+        /// agent's own speed logic per frame.
+        /// </summary>
+        private static float _agentSpeedBase = -1f;
+
+        private static void ApplyAgentSpeedScale()
+        {
+            try
+            {
+                float factor = Prefs.SpeedFactor();
+                if (_agentSpeedBase < 0f)
+                {
+                    if (factor == 1f) return;   // nothing to do, nothing to remember
+                    _agentSpeedBase = VehicleAgent.KinematicModeSpeedMultiplier;
+                }
+                VehicleAgent.KinematicModeSpeedMultiplier = _agentSpeedBase * factor;
+            }
+            catch (Exception ex)
+            {
+                DriversMod.Verbose("Could not scale agent speed: " + ex.Message);
+            }
+        }
+
+        private static void RestoreAgentSpeedScale()
+        {
+            if (_agentSpeedBase < 0f) return;
+            foreach (var pair in States)
+            {
+                TripState other = pair.Value;
+                if (other.VisibleDrive && other.AgentDriving) return;   // still needed
+            }
+            try
+            {
+                VehicleAgent.KinematicModeSpeedMultiplier = _agentSpeedBase;
+            }
+            catch (Exception ex)
+            {
+                DriversMod.Verbose("Could not restore agent speed: " + ex.Message);
+            }
+            _agentSpeedBase = -1f;
+        }
+
         /// <summary>Would the game run this van under real physics right now (player near)?</summary>
         private static bool WouldRunPhysical(LandVehicle vehicle)
         {
@@ -1174,8 +1417,11 @@ namespace Drivers
                                                       Prefs.StopAtLights.Value);
                 }
                 catch { }
+                state.WaitingSince = 0f;
                 vehicle.HandbrakeApplied = false;
                 vehicle.BrakesApplied = false;
+
+                ApplyAgentSpeedScale();
 
                 var settings = new NavigationSettings
                 {
@@ -1185,6 +1431,7 @@ namespace Drivers
                 };
 
                 state.NativeNavFailed = false;
+                state.TrimPathPending = false;
                 TripState captured = state;
                 var callback = DelegateSupport.ConvertDelegate<VehicleAgent.NavigationCallback>(
                     (Action<VehicleAgent.ENavigationResult>)(result =>
@@ -1192,10 +1439,15 @@ namespace Drivers
                         DriversMod.Verbose("Native navigation result: " + result);
                         if (result.ToString().IndexOf("Fail", StringComparison.OrdinalIgnoreCase) >= 0)
                             captured.NativeNavFailed = true;
+                        else
+                            captured.TrimPathPending = true;
                     }));
 
                 agent.Navigate(state.RouteEnd, settings, callback);
 
+                // The success callback proved unreliable - arm the hairpin trim here
+                // and let the frame loop apply it once the fresh path shows up.
+                state.TrimPathPending = true;
                 state.AgentDriving = true;
                 state.PinnedSince = 0f;
                 DriversMod.Verbose("Native Navigate issued from " +
@@ -1271,11 +1523,39 @@ namespace Drivers
 
                 if (speed < 0.5f && throttle < 0.3f)
                 {
-                    // Holding on purpose - waiting is not stalling.
+                    // Holding on purpose - waiting is not stalling. But nothing on the
+                    // road holds a van for over a minute: past that the "wait" is a
+                    // beached agent (watched at the Barn junction: overshot the turn,
+                    // throttle idle, would sit forever with the clock frozen).
+                    if (state.WaitingSince <= 0f) state.WaitingSince = Now;
+                    if (Now - state.WaitingSince > 75f && state.Relaunches < 10)
+                    {
+                        state.Relaunches++;
+                        DriversMod.Verbose("Agent idle for 75s - beached, not waiting. " +
+                                           "Gliding on (re-launch " + state.Relaunches + ").");
+                        try
+                        {
+                            VehicleAgent agent = vehicle.Agent;
+                            if (agent != null)
+                            {
+                                agent.StopNavigating();
+                                agent.EndDriving();
+                            }
+                        }
+                        catch { }
+                        ResyncMoverToVehicle(vehicle, state);
+                        DisarmSimulation(vehicle);
+                        state.AgentDriving = false;
+                        state.PinnedSince = 0f;
+                        state.WaitingSince = 0f;
+                        state.LaunchedAt = Now;
+                        return;
+                    }
                     state.BestDistanceAt = Now;
                     state.PinnedSince = 0f;
                     return;
                 }
+                state.WaitingSince = 0f;
 
                 if (speed < 0.5f && throttle > 0.5f)
                 {
@@ -1371,7 +1651,8 @@ namespace Drivers
             return point;
         }
 
-        /// <summary>Metres per second on the open road; reads as unhurried town driving.</summary>
+        /// <summary>Metres per second on the open road; reads as unhurried town driving.
+        /// Scaled by the DriveSpeedMultiplier preference wherever it is used.</summary>
         private const float CruiseSpeed = 11f;
 
         /// <summary>
@@ -1393,10 +1674,104 @@ namespace Drivers
                 if (state.AgentDriving)
                 {
                     // Native driving: the game manages its own physics and mode swaps.
+                    if (state.TrimPathPending && TrimPathHairpin(state.Vehicle))
+                        state.TrimPathPending = false;
                     continue;
                 }
                 MoveAlongRoute(state, dt);
             }
+        }
+
+        /// <summary>
+        /// The road graph's driveway connections can put a hairpin in the computed path:
+        /// up into the junction mouth, ~180 degrees back, then off along the street.
+        /// Watched at the Barn: the van overshoots the reversal into the trees and
+        /// beaches. No car path legitimately reverses direction within a few metres of
+        /// launch, so find the reversal tip and widen the cut until what remains is a
+        /// corner a van can actually drive.
+        /// </summary>
+        private static bool TrimPathHairpin(LandVehicle vehicle)
+        {
+            try
+            {
+                if (!IsAlive(vehicle)) return true;
+                var agent = vehicle.Agent;
+                var path = agent != null ? agent.path : null;
+                var points = path != null ? path.vectorPath : null;
+                if (points == null) return false;   // path not assigned yet - retry
+                if (points.Count < 12) return true;
+
+                int count = points.Count;
+                var pts = new Vector3[count];
+                for (int i = 0; i < count; i++) pts[i] = points[i];
+
+                // A stale path from an earlier leg starts somewhere else entirely -
+                // keep retrying until the fresh calculation (starting at the van) lands.
+                Vector3 position = vehicle.transform.position;
+                if (Vector3.Distance(pts[0], position) > 25f) return false;
+                int nearest = 0;
+                float bestSqr = float.MaxValue;
+                for (int i = 0; i < count; i++)
+                {
+                    float d = (pts[i] - position).sqrMagnitude;
+                    if (d < bestSqr) { bestSqr = d; nearest = i; }
+                }
+                int floor = Mathf.Max(3, nearest + 3);
+
+                // Look for a direction reversal in the launch stretch only.
+                const float ScanArc = 90f;
+                float arc = 0f;
+                for (int r = floor; r < count - 4 && arc < ScanArc; r++)
+                {
+                    arc += Vector3.Distance(pts[r - 1], pts[r]);
+                    Vector3 dirIn = pts[r] - pts[r - 3];
+                    Vector3 dirOut = pts[r + 3] - pts[r];
+                    if (dirIn.magnitude < 0.5f || dirOut.magnitude < 0.5f) continue;
+                    if (Vector3.Dot(dirIn.normalized, dirOut.normalized) > -0.3f) continue;
+
+                    // Reversal tip found. Widen [a..b] around it until the entry and
+                    // exit headings form a corner of at most ~95 degrees.
+                    int a = r, b = r;
+                    for (int widen = 0; widen < 80; widen++)
+                    {
+                        Vector3 entry = pts[a] - pts[a - 3];
+                        Vector3 exit = pts[b + 3] - pts[b];
+                        if (entry.magnitude > 0.5f && exit.magnitude > 0.5f &&
+                            Vector3.Dot(entry.normalized, exit.normalized) > -0.1f)
+                            break;
+                        bool canBack = a > floor;
+                        bool canForward = b < count - 5;
+                        if (!canBack && !canForward) break;
+                        if ((widen % 2 == 0 && canForward) || !canBack) b++;
+                        else a--;
+                    }
+                    // Land the splice on a straight stretch: exiting mid-corner leaves
+                    // the van hugging the outside of the bend, aimed at the street
+                    // furniture there (watched: the VMS board west of the Barn junction).
+                    for (int extend = 0; extend < 12 && b < count - 7; extend++)
+                    {
+                        Vector3 d1 = pts[b + 3] - pts[b];
+                        Vector3 d2 = pts[b + 6] - pts[b + 3];
+                        if (d1.magnitude > 0.3f && d2.magnitude > 0.3f &&
+                            Vector3.Dot(d1.normalized, d2.normalized) > 0.995f)
+                            break;
+                        b++;
+                    }
+                    if (b - a < 2) return true;
+
+                    points.RemoveRange(a + 1, b - a - 1);
+                    DriversMod.Verbose("Excised a path hairpin: " + (b - a - 1) +
+                                       " points near " + pts[r].ToString("0") +
+                                       " (corner now " + pts[a].ToString("0") + " -> " +
+                                       pts[b].ToString("0") + ").");
+                    return true;
+                }
+            }
+            catch (Exception ex)
+            {
+                DriversMod.Verbose("Path hairpin trim failed: " + ex.Message);
+            }
+            return true;
         }
 
         private static void MoveAlongRoute(TripState state, float dt)
@@ -1413,24 +1788,26 @@ namespace Drivers
                 // the body back to physics, and losing that race once froze a launch solid.
                 DisarmSimulation(vehicle);
 
-                // Ease into sharp corners and the final node; cruise otherwise.
+                // Ease into sharp corners and the final node; cruise otherwise. The player's
+                // speed preference scales all of it - corners stay proportionally slower.
+                float pace = Prefs.SpeedFactor();
                 Vector3 a = route[state.SegIndex];
                 Vector3 b = route[state.SegIndex + 1];
-                float targetSpeed = CruiseSpeed;
+                float targetSpeed = CruiseSpeed * pace;
                 if (Vector3.Distance(a, b) - state.SegT < 9f)
                 {
                     if (state.SegIndex + 2 >= route.Count)
                     {
-                        targetSpeed = 4f;
+                        targetSpeed = 4f * pace;
                     }
                     else
                     {
                         float bend = Vector3.Angle(b - a, route[state.SegIndex + 2] - b);
-                        if (bend > 60f) targetSpeed = 4f;
-                        else if (bend > 25f) targetSpeed = 7f;
+                        if (bend > 60f) targetSpeed = 4f * pace;
+                        else if (bend > 25f) targetSpeed = 7f * pace;
                     }
                 }
-                state.DriveSpeed = Mathf.MoveTowards(state.DriveSpeed, targetSpeed, 6f * dt);
+                state.DriveSpeed = Mathf.MoveTowards(state.DriveSpeed, targetSpeed, 6f * pace * dt);
 
                 state.SegT += state.DriveSpeed * dt;
                 while (state.SegIndex < route.Count - 1)
@@ -1466,8 +1843,10 @@ namespace Drivers
                         Mathf.Min(1f, 6f * dt));
 
                 // Realistic style: the glide is only ever a fallback. Offer the wheel back
-                // to native driving once things have settled, a few times at most.
-                if (RealisticStyle &&
+                // to native driving once things have settled, a few times at most. Never
+                // for a probe - nothing minds a probe's agent, so a refused handoff
+                // would freeze it mid-route.
+                if (RealisticStyle && !state.ProbeDrive &&
                     Now - state.LaunchedAt > 4f &&
                     state.Relaunches < 3 &&
                     Vector3.Distance(position, state.RouteEnd) > 60f)
@@ -1539,6 +1918,12 @@ namespace Drivers
         {
             state.VisibleDrive = false;
             state.Route = null;
+            state.AgentDriving = false;
+            RestoreAgentSpeedScale();
+
+            // The taxi passenger gets out wherever the drive ends - the arrival
+            // teleport only ever moves a player who is not already standing there.
+            UnseatPlayer(vehicle, state);
 
             // The launch forced the van kinematic; give the body back to the game's own
             // distance-based management so nothing stays hand-frozen after the drive.
@@ -1747,6 +2132,33 @@ namespace Drivers
                 DriversMod.Verbose("Could not change vehicle visibility: " + ex.Message);
             }
 
+            // An off-screen leg stashes the van at ground level near the destination
+            // (a sky stash used to save mid-transit as an airborne van). Invisible is
+            // not enough: with its colliders live it was an invisible roadblock, so
+            // they go off for the stash and back on for the world - and with no
+            // colliders the body must be frozen too, or gravity drops it through the
+            // road. Both are runtime-only state: a save taken mid-stash reloads as an
+            // ordinary parked van, and every unhide path runs the symmetric restore.
+            try
+            {
+                var colliders = vehicle != null
+                    ? vehicle.GetComponentsInChildren<Collider>(true) : null;
+                if (colliders != null)
+                {
+                    for (int i = 0; i < colliders.Length; i++)
+                    {
+                        Collider collider = colliders[i];
+                        if (collider != null) collider.enabled = !hidden;
+                    }
+                }
+                var rb = vehicle != null ? vehicle.Rb : null;
+                if (rb != null) rb.isKinematic = hidden;
+            }
+            catch (Exception ex)
+            {
+                DriversMod.Verbose("Could not toggle vehicle colliders: " + ex.Message);
+            }
+
             try
             {
                 if (employee != null) employee.SetVisible(!hidden, true);
@@ -1770,8 +2182,16 @@ namespace Drivers
             try
             {
                 state.StashedFrom = vehicle.transform.position;
-                vehicle.SetTransform(state.StashedFrom + Vector3.up * 250f,
-                                     vehicle.transform.rotation);
+                // On the ground at the destination-side road node, not 250 m in the sky:
+                // a game save taken mid-transit (sleeping through a leg is the designed
+                // flow) captured the airborne position into the vanilla save, which a
+                // reload then dropped from height. A ground stash saves as an ordinarily
+                // parked van and reads sanely even with the mod removed.
+                Vector3? roadSpot = RoadRoute.NearestNodePosition(state.Target);
+                Vector3 spot = roadSpot.HasValue
+                    ? GroundSnap(roadSpot.Value) + Vector3.up * 0.3f
+                    : state.StashedFrom + Vector3.up * 250f;   // no roads: old behaviour
+                vehicle.SetTransform(spot, vehicle.transform.rotation);
                 vehicle.UpdatePhysicallySimulated(true);
             }
             catch (Exception ex)
@@ -1802,8 +2222,11 @@ namespace Drivers
                                                LandVehicle vehicle, TripState state)
         {
             if (!state.Hidden) return;
-            state.Hidden = false;
-            if (vehicle == null) return;
+            if (vehicle == null)
+            {
+                state.Hidden = false;   // nothing to restore
+                return;
+            }
 
             try
             {
@@ -1824,12 +2247,16 @@ namespace Drivers
 
                 Unstash(vehicle, state);
                 SetHidden(vehicle, employee, false);
+                // Only a completed restore clears the flag: cleared up front, one thrown
+                // interop call left the van invisible in the sky with nothing retrying.
+                state.Hidden = false;
                 Report(record, state, "the trip was called off - the van is back at " +
                                       (spot != null ? BayName(home) : "where it left from") + ".");
             }
             catch (Exception ex)
             {
-                DriversMod.Warn("Could not bring an aborted trip's van back: " + ex.Message);
+                DriversMod.Warn("Could not bring an aborted trip's van back (will retry): " +
+                                ex.Message);
             }
         }
 
@@ -1876,6 +2303,8 @@ namespace Drivers
                 }
                 else
                 {
+                    // A cargo leg reaching its destination is the intro quest's last step.
+                    if (outbound) DriverIntroQuest.NotifyDelivered();
                     Report(record, state, "parked at " + BayName(target));
                 }
             }
@@ -1901,6 +2330,49 @@ namespace Drivers
             }
         }
 
+        /// <summary>Seat the local player as a passenger for a visible ride-along taxi.</summary>
+        private static void SeatPlayerInVan(LandVehicle vehicle, TripState state)
+        {
+            try
+            {
+                var player = Il2CppScheduleOne.PlayerScripts.Player.Local;
+                var seats = vehicle != null ? vehicle.Seats : null;
+                if (player == null || seats == null) return;
+                for (int i = 0; i < seats.Length; i++)
+                {
+                    var seat = seats[i];
+                    if (seat == null || seat.isDriverSeat || seat.isOccupied) continue;
+                    player.EnterVehicle(vehicle, seat);
+                    state.PlayerRiding = true;
+                    DriversMod.Verbose("Player seated for the taxi ride.");
+                    return;
+                }
+                DriversMod.Verbose("No free passenger seat - the player arrives by teleport instead.");
+            }
+            catch (Exception ex)
+            {
+                DriversMod.Verbose("Could not seat the player: " + ex.Message +
+                                   " - they arrive by teleport instead.");
+            }
+        }
+
+        /// <summary>Let the taxi passenger out beside wherever the van now stands.</summary>
+        private static void UnseatPlayer(LandVehicle vehicle, TripState state)
+        {
+            if (!state.PlayerRiding) return;
+            state.PlayerRiding = false;
+            try
+            {
+                var player = Il2CppScheduleOne.PlayerScripts.Player.Local;
+                if (player == null || vehicle == null || !vehicle.LocalPlayerIsInVehicle) return;
+                player.ExitVehicle(vehicle.GetClosestExitPoint(vehicle.transform.position));
+            }
+            catch (Exception ex)
+            {
+                DriversMod.Verbose("Could not unseat the player: " + ex.Message);
+            }
+        }
+
         /// <summary>Put the player next to the van at the end of a ride-along taxi.</summary>
         private static void TeleportPlayerBeside(ParkingSpot spot, LandVehicle vehicle)
         {
@@ -1913,7 +2385,11 @@ namespace Drivers
                     DriversMod.Warn("Taxi arrived, but the player could not be moved.");
                     return;
                 }
-                movement.Teleport(BesidePoint(spot, vehicle, 3.5f), false);
+                // A player who rode along visibly is already standing at the van -
+                // the teleport is only for the off-screen (or converted) ride.
+                Vector3 point = BesidePoint(spot, vehicle, 3.5f);
+                if (Vector3.Distance(movement.transform.position, point) < 30f) return;
+                movement.Teleport(point, false);
             }
             catch (Exception ex)
             {
@@ -1971,7 +2447,14 @@ namespace Drivers
 
         // ------------------------------------------------------------------ helpers
 
-        private static float Now => UnityEngine.Time.realtimeSinceStartup;
+        /// <summary>
+        /// Time.time, deliberately not realtimeSinceStartup: realtime keeps advancing
+        /// while the player loop is suspended (alt-tab without runInBackground, OS
+        /// sleep, pause), so every stall clock saw phantom minutes on resume and, e.g.,
+        /// an alt-tab during an unload sent the van home full - the boomerang again.
+        /// Time.time only advances with frames (resume jump capped by maximumDeltaTime).
+        /// </summary>
+        private static float Now => UnityEngine.Time.time;
 
         private static TripState StateFor(string guid)
         {

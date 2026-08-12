@@ -18,6 +18,7 @@ internal static class Tests
         TripReturn();
         TripHysteresis();
         TripDeliveryRightOfWay();
+        TripThresholdHint();
         BayRefModel();
         RunModel();
         RosterJsonV2();
@@ -72,6 +73,16 @@ internal static class Tests
         TripSnapshot s = Loaded();
         s.RouteConfigured = false;
         Check("unconfigured run aborts", TripPlanner.Next(TripPhase.Idle, s).Action, TripAction.Abort);
+        Check("unconfigured run reads as absent",
+            TripPlanner.Next(TripPhase.Idle, s).Reason.Contains("no run set up"), true);
+
+        // A paused run is reported as paused, with the way to resume it - not as missing.
+        s = Loaded();
+        s.RouteConfigured = false;
+        s.RunPaused = true;
+        TripDecision paused = TripPlanner.Next(TripPhase.Idle, s);
+        Check("paused run still aborts the trip", paused.Action, TripAction.Abort);
+        Check("paused run says it is paused", paused.Reason.Contains("paused"), true);
 
         s = Loaded();
         s.DestBayResolved = false;
@@ -465,6 +476,23 @@ internal static class Tests
         Check("arrival waits out an active delivery", d.Action, TripAction.Wait);
         Check("arrival stays in the arriving phase", d.Phase, TripPhase.ArrivingAtDest);
 
+        // ...including on the very tick the journey completes: the arrival decision must
+        // route through the same guards, not park directly.
+        s = Loaded();
+        s.VehicleAtSourceBay = false;
+        s.DestBayDeliveryActive = true;
+        s.TransitMinutesElapsed = s.TransitMinutesTotal;
+        d = TripPlanner.Next(TripPhase.DrivingToDest, s);
+        Check("the arrival tick itself yields to a delivery", d.Action, TripAction.Wait);
+
+        s = Loaded();
+        s.VehicleAtSourceBay = false;
+        s.VisibleDriveActive = true;
+        s.VisibleDriveArrived = true;
+        s.DestBayDeliveryActive = true;
+        Check("a visible arrival also yields to a delivery",
+            TripPlanner.Next(TripPhase.DrivingToDest, s).Action, TripAction.Wait);
+
         // Same on the way home.
         s = Loaded();
         s.VehicleAtSourceBay = false;
@@ -513,6 +541,103 @@ internal static class Tests
         d = TripPlanner.Next(TripPhase.Idle, s);
         Check("taxi waits out a delivery at the target", d.Action, TripAction.Wait);
         Check("taxi's delivery wait says why", d.Reason.Contains("delivery"), true);
+
+        // The ride-along passenger sitting in the van is the point, not a takeover.
+        s = Loaded();
+        s.CargoUnits = 0;
+        s.TaxiRequested = true;
+        s.TaxiRideAlong = true;
+        s.PlayerInVehicle = true;
+        d = TripPlanner.Next(TripPhase.DrivingToDest, s);
+        Check("a seated taxi passenger does not abort the ride", d.Action != TripAction.Abort, true);
+
+        // A plain van fetch with the player at the wheel is still theirs to keep.
+        s = Loaded();
+        s.CargoUnits = 0;
+        s.TaxiRequested = true;
+        s.TaxiRideAlong = false;
+        s.PlayerInVehicle = true;
+        d = TripPlanner.Next(TripPhase.Idle, s);
+        Check("a player-held van still cancels a van fetch", d.Action, TripAction.Abort);
+        Check("the fetch cancel says why", d.Reason.Contains("driving"), true);
+
+        // -- the stranded-van recovery ------------------------------------
+        // An anywhere-taxi departs with the van in no bay at all - that is the point.
+        s = Loaded();
+        s.CargoUnits = 0;
+        s.VehicleAtSourceBay = false;
+        s.TaxiRequested = true;
+        s.TaxiFromAnywhere = true;
+        d = TripPlanner.Next(TripPhase.Idle, s);
+        Check("anywhere-taxi departs a van outside any bay", d.Action, TripAction.WalkToVehicle);
+        Check("anywhere-taxi starts with the walk", d.Phase, TripPhase.WalkingToVan);
+
+        // The delivery right of way is not weakened by the recovery path.
+        s = Loaded();
+        s.CargoUnits = 0;
+        s.VehicleAtSourceBay = false;
+        s.TaxiRequested = true;
+        s.TaxiFromAnywhere = true;
+        s.DestBayDeliveryActive = true;
+        Check("anywhere-taxi still waits out a delivery",
+            TripPlanner.Next(TripPhase.Idle, s).Action, TripAction.Wait);
+
+        // Without the anywhere flag, a taxi whose van moved away just reports and holds.
+        s = Loaded();
+        s.CargoUnits = 0;
+        s.VehicleAtSourceBay = false;
+        s.TaxiRequested = true;
+        d = TripPlanner.Next(TripPhase.Idle, s);
+        Check("a bay taxi does not chase a moved van", d.Action, TripAction.Wait);
+        Check("the moved-van hold says where to put it", d.Reason.Contains("bring it"), true);
+
+        // A LOADED van being fetched must never read "at the destination with cargo"
+        // and detour into Unloading - the synthetic taxi run has no real return leg.
+        s = Loaded();
+        s.CargoUnits = 30;
+        s.VehicleAtSourceBay = true;
+        s.VehicleAtDestBay = true;   // taxi target measured as the dest
+        s.TaxiRequested = true;
+        d = TripPlanner.Next(TripPhase.Idle, s);
+        Check("a loaded taxi never detours into Unloading", d.Phase != TripPhase.Unloading, true);
+
+        s = Loaded();
+        s.CargoUnits = 30;
+        s.VehicleAtSourceBay = false;
+        s.VehicleAtDestBay = true;
+        s.TaxiRequested = true;
+        s.TaxiFromAnywhere = true;
+        d = TripPlanner.Next(TripPhase.Idle, s);
+        Check("a loaded anywhere-fetch never detours into Unloading",
+            d.Phase != TripPhase.Unloading, true);
+    }
+
+    private static void TripThresholdHint()
+    {
+        // A part-loaded van nothing has touched for minutes earns the threshold hint.
+        TripSnapshot s = Loaded();
+        s.CargoUnits = 12;
+        s.DepartThreshold = 40;
+        s.SecondsSinceCargoChanged = TripPlanner.CargoStallHintSeconds + 1f;
+        TripDecision d = TripPlanner.Next(TripPhase.Idle, s);
+        Check("stalled part-load still waits", d.Action, TripAction.Wait);
+        Check("stalled part-load hints at the threshold", d.Reason.Contains("threshold"), true);
+
+        // A van being actively loaded gets no such nag.
+        s = Loaded();
+        s.CargoUnits = 12;
+        s.DepartThreshold = 40;
+        s.SecondsSinceCargoChanged = 10f;
+        Check("an actively loading van is not nagged",
+            TripPlanner.Next(TripPhase.Idle, s).Reason.Contains("threshold"), false);
+
+        // An empty van gets the plain waiting message even when nothing is happening.
+        s = Loaded();
+        s.CargoUnits = 0;
+        s.DepartThreshold = 40;
+        s.SecondsSinceCargoChanged = 999f;
+        Check("an empty van is not told to lower the threshold",
+            TripPlanner.Next(TripPhase.Idle, s).Reason.Contains("threshold"), false);
     }
 
     // ---------------------------------------------------------------- model
@@ -619,6 +744,19 @@ internal static class Tests
         Check("empty object yields an empty roster", DriverRoster.FromJson("{}").Drivers.Count, 0);
         Check("driver with no guid is dropped",
             DriverRoster.FromJson("{\"drivers\":[{\"property\":\"x\"}]}").Drivers.Count, 0);
+
+        // Intro quest progress rides in the same file.
+        var progressed = new DriverRoster { IntroStep = 3, IntroDone = false };
+        DriverRoster progressedBack = DriverRoster.FromJson(progressed.ToJson());
+        Check("intro step survives", progressedBack.IntroStep, 3);
+        Check("intro not done survives", progressedBack.IntroDone, false);
+
+        var done = new DriverRoster { IntroStep = 5, IntroDone = true };
+        Check("intro done survives", DriverRoster.FromJson(done.ToJson()).IntroDone, true);
+        Check("old file with no intro fields reads as step 0",
+            DriverRoster.FromJson("{\"drivers\":[]}").IntroStep, 0);
+        Check("old file with no intro fields reads as not done",
+            DriverRoster.FromJson("{\"drivers\":[]}").IntroDone, false);
     }
 
     private static void RosterMigrationV1()

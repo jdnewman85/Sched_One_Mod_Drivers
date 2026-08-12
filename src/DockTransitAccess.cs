@@ -198,6 +198,10 @@ namespace Drivers
         {
             if (!Active || !Prefs.BridgeDockSlots.Value) return;
 
+            // Slot lists and accepting flags are server state; a joining client that
+            // bridged them locally would only ever diverge from what the host syncs.
+            if (!Net.IsAuthority) return;
+
             // Dock occupancy changes on the order of minutes, and the one latency-sensitive
             // transition - a driver pulling out - goes through ReleaseBay synchronously. A
             // slow sweep over only the bays that can ever be bridged (owned properties)

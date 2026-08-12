@@ -17,12 +17,22 @@ This mod does three things:
 3. **Deliveries keep right of way.** Drivers hold, reroute or clear out whenever a vanilla
    delivery is using — or heading for — one of their bays.
 
-Requires [MelonLoader](https://melonwiki.xyz/) 0.7.3 or later.
+Requires [MelonLoader](https://melonwiki.xyz/) 0.7.3 or later, on the game's standard
+(IL2CPP) branch. The `alternate` Mono beta branch is not supported - the mod is built
+against the IL2CPP interop surface throughout.
 
 ## Install
 
 Drop `Drivers.dll` into `Schedule I\Mods\`. Launch once so MelonLoader generates its interop
 assemblies if you have never run a mod before.
+
+## Getting started
+
+With the mod installed, loading a save adds a short journal quest, **The Driver**, that
+walks through the whole loop: hire a driver from Manny, assign them a vehicle, set up a
+run between two loading bays, settle them in, and watch the first load arrive. Follow it
+and you have seen everything the mod does. (`IntroQuest = false` hides it; finishing it
+retires it for that save.)
 
 ## Loading bays
 
@@ -66,11 +76,12 @@ row drops down a list of the eligible values — pick one and it is set:
 - **Depart at** — the departure threshold, on a slider (1-100 units).
 
 Their locker row works as normal — like any employee, a new driver needs to be greeted and
-led in, given a locker, and paid before they will work. The same settings are also on the
-**F8** driver panel and as console commands (`~`):
+led in, given a locker, and paid before they will work. The runs and thresholds are also on
+the **F8** driver panel, and everything is available as console commands (`~`):
 
 | Command | What it does |
 | --- | --- |
+| `driver help` | This list, in-game. |
 | `driver bays` | Number every loading bay you own. |
 | `driver list` | Your drivers, their runs, and what they are doing right now. |
 | `driver source [d] <bay>` / `driver dest [d] <bay>` | The run's two ends (source must be on their property). |
@@ -80,8 +91,8 @@ led in, given a locker, and paid before they will work. The same settings are al
 | `driver go [d]` / `driver stop [d]` | Start or pause the run. |
 | `driver addrun [d]` | A second run to alternate with. |
 | `driver why [d]` | Explain exactly what a driver is doing and what it is waiting for. |
-| `driver taxi [d] <bay>` | Ride along: stand next to the parked van, and you arrive with it. |
-| `driver come [d]` | Bring the van to the bay nearest you. |
+| `driver taxi [d] <bay>` | Ride along: stand next to the parked van and ride in it to that bay. |
+| `driver come [d]` | Bring the van to the bay nearest you - even one stranded mid-street. |
 | `driver fire [d]` | Back to normal duties, at their old wage. |
 
 `[d]` is the number from `driver list`; omit it when you only have one driver.
@@ -102,8 +113,8 @@ vehicle you park somewhere for your own reasons stays yours. The driver will:
 
 If nothing unloads the van for a few minutes, the driver brings it home with the cargo rather
 than abandoning it at a far bay. If the player takes the wheel, the driver stands down
-immediately. A van parked away from the run's bays is reported, never fetched — ask
-`driver why` and they will tell you where to put it.
+immediately. A van parked away from the run's bays is reported, never quietly drafted — ask
+`driver why` and they will tell you where it is, or `driver come` to have it fetched.
 
 ### Watch them from your phone
 
@@ -117,9 +128,11 @@ turns them off.
 
 ### Catch a ride
 
-Stand next to a parked van you own (in any loading bay) and run `driver taxi <bay>` — the
-driver takes the van there and you arrive with it. `driver come` instead brings the van to
-the bay nearest you. A taxi pauses the driver's normal run; `driver go` resumes it. Deliveries
+Stand next to the driver's assigned van while it is parked in a loading bay and run
+`driver taxi <bay>` — the driver takes the van there and you arrive with it. `driver come` instead brings the van to
+the bay nearest you — and if the van is not in a bay at all (a trip interrupted by quitting
+mid-drive, or one you borrowed and left across town), the driver goes and fetches it from
+wherever it stands. A taxi pauses the driver's normal run; `driver go` resumes it. Deliveries
 keep right of way here too.
 
 ### Deliveries
@@ -147,6 +160,8 @@ Drivers give way to the delivery system in every case:
 | `VisibleDriving` | `true` | Drive the city-street leg physically along the road network. |
 | `DrivingStyle` | `realistic` | `realistic`: the game's vehicle AI drives (lights, braking); `glide`: the mod moves the van directly. |
 | `StopAtLights` | `true` | Realistic driving stops for reds. Waiting never counts as stuck. |
+| `DriveSpeedMultiplier` | `1` | Scales visible driving speed, and the pace a converted off-screen leg is charged at (0.25-4). With `VisibleDriving` off, `TravelGameHours` alone decides leg time. |
+| `IntroQuest` | `true` | The journal quest that walks through the first hire and run. |
 | `MapMarkers` | `true` | A phone-map marker per driver while their van is en route. |
 | `TravelGameHours` | `6` | In-game hours an off-screen cargo leg takes. |
 | `TaxiGameMinutes` | `60` | In-game minutes an off-screen taxi ride takes. |
@@ -161,18 +176,54 @@ Development switches (`AutoLoadLastSave`, `TestBridge`) should stay off for norm
 
 ## How the van drives
 
-The game's own vehicle pathfinder never completes a request in this build (its own traffic
-included — every search dies with `Path Failed`), so the mod does its own routing: it reads
-the road-node graph the game ships, finds the route itself, and hands the finished path to
-the vehicle's stock driving AI to steer. The van pulls onto the road outside its lot, drives
-the streets at street speed, and parks into the bay at the far end.
+In the default `realistic` style the van is driven by the game's own vehicle AI — the same
+system its civilian traffic uses — with real physics near you (wheels, suspension, braking)
+and the game's usual simplified simulation at a distance. The mod computes a reference route
+over the road-node graph the game ships (one-way streets respected), watches the drive, and
+patches over the vehicle AI's known rough edges: a path oddity at some driveway junctions is
+trimmed before launch, and a van that wedges itself glides on along the route instead of
+blocking the run. The `glide` style skips the vehicle AI entirely and moves the van along
+the route directly — visually simpler and effectively unstickable. Either way the van pulls
+onto the road outside its lot, drives the streets, and parks into the bay at the far end.
 
 When no road route exists, or `VisibleDriving` is off, the leg falls back to what earlier
 versions always did: the van leaves the world for `TravelGameHours` of game time and arrives
 when a working trip plausibly would. A drive that gets stuck mid-route (a blocked road, a
 pile-up) finishes off-screen too, but only for about the time the remaining drive would have
-taken — a minute or so, not the full journey allowance. A ride-along taxi always stays
-off-screen — you are notionally inside it.
+taken — a minute or so, not the full journey allowance. A ride-along taxi seats you in the
+van for real: you watch the whole drive from the passenger seat and get out at the far end.
+Only when the drive cannot be shown (no route, `VisibleDriving` off) does it fall back to
+the old off-screen ride with an arrival teleport.
+
+## Multiplayer
+
+Everything the mod does — moving vans, tasking employees, opening docks — acts on state the
+host owns, so the mod runs **host-side**: install it on the host and drivers work for the
+whole session. A player who joins with the mod installed idles as a client (it detects this
+and says so in the log): no roster loads and nothing is moved or bridged, though the
+cosmetic patches (dock route options in pickers, the `driver` console verbs) remain present
+locally — harmless when the host runs the mod, and best not relied on when it does not.
+Clients see the host's vans move either way, since vehicle positions are synced by the
+game. Multiplayer beyond this host-side arrangement is not yet tested — treat it as
+experimental and report what you find.
+
+## Interrupted trips, quits, and other rude surprises
+
+The mod is built so that nothing a trip does can outlive the trip:
+
+- The roster file saves the moment anything changes, and again on quit. A file that cannot
+  be parsed is set aside (`.unreadable`) rather than overwritten.
+- Quit mid-trip and reload: the driver works out where everything stands from the world
+  itself. A van parked at either bay resumes as normal; a van left anywhere else is
+  reported (`driver why`), and `driver come` sends the driver to fetch it.
+- Take the wheel of your van mid-trip and the driver stands down instantly; park it back
+  in a run bay and the run picks up again.
+- Fire a driver mid-trip and the van is brought back to the bay it left (never abandoned
+  invisible or in transit); their old wage is restored.
+- Transfer a driver to another property and their runs clear, with a log line saying to
+  set up new ones.
+- Off-screen legs park the van at ground level near the destination while they travel, so
+  even a save taken mid-journey holds nothing stranger than a parked van.
 
 ## Where your drivers are saved
 

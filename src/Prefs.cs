@@ -47,8 +47,18 @@ namespace Drivers
         public static MelonPreferences_Entry<bool> VisibleDriving;
         public static MelonPreferences_Entry<string> DrivingStyle;
         public static MelonPreferences_Entry<bool> StopAtLights;
+        public static MelonPreferences_Entry<float> DriveSpeedMultiplier;
         public static MelonPreferences_Entry<bool> MapMarkers;
+        public static MelonPreferences_Entry<bool> IntroQuest;
         public static MelonPreferences_Entry<string> PanelKey;
+
+        /// <summary>The speed multiplier as a safe factor, whatever was typed into the cfg.</summary>
+        public static float SpeedFactor()
+        {
+            float value = DriveSpeedMultiplier != null ? DriveSpeedMultiplier.Value : 1f;
+            if (float.IsNaN(value) || float.IsInfinity(value)) return 1f;
+            return value < 0.25f ? 0.25f : value > 4f ? 4f : value;
+        }
 
         public static void Initialize()
         {
@@ -121,13 +131,15 @@ namespace Drivers
                 description: "How many source->destination runs one driver can be assigned.");
 
             MaxItemsPerTrip = _cfg.CreateEntry("MaxItemsPerTrip", 20,
-                description: "Cap on item stacks moved in a single trip.");
+                description: "Default departure threshold for newly created runs - cargo units " +
+                             "aboard before the driver sets off. Each run's own threshold is " +
+                             "set on the clipboard or with 'driver threshold'.");
 
             TravelGameHours = _cfg.CreateEntry("TravelGameHours", 6f,
-                description: "In-game hours a cargo leg takes. The van and driver are off the map " +
-                             "for the journey rather than driven - the game's vehicle pathfinder " +
-                             "does not complete a route in this build. Time spent asleep counts, " +
-                             "like the game's own deliveries.");
+                description: "In-game hours an off-screen cargo leg takes - the fallback when " +
+                             "VisibleDriving is off. Time spent asleep counts, like the game's " +
+                             "own deliveries. (A visible drive that has to give up mid-route " +
+                             "finishes off-screen too, but is charged at driving pace instead.)");
 
             TaxiGameMinutes = _cfg.CreateEntry("TaxiGameMinutes", 60f,
                 description: "In-game minutes a taxi ride takes. Kept much shorter than a cargo " +
@@ -140,10 +152,22 @@ namespace Drivers
                              "detected and self-heals. 'glide': the mod moves the van along " +
                              "the route directly - perfectly reliable, visually simpler.");
 
+            DriveSpeedMultiplier = _cfg.CreateEntry("DriveSpeedMultiplier", 1f,
+                description: "Scales how fast a driver's van moves on a visible drive, and how " +
+                             "long a converted off-screen leg is charged for. 1 = normal town " +
+                             "pace, 2 = twice as fast. Used between 0.25 and 4. In 'realistic' " +
+                             "style the scale applies while the game simulates the van at a " +
+                             "distance; up close, real physics and the road's own speed win.");
+
             StopAtLights = _cfg.CreateEntry("StopAtLights", true,
                 description: "Realistic driving stops for red lights. Waiting at a light " +
                              "never counts as being stuck. Turn off to run the empty town's " +
                              "reds like earlier versions did.");
+
+            IntroQuest = _cfg.CreateEntry("IntroQuest", true,
+                description: "Offer the short introductory quest that walks through hiring a " +
+                             "driver and setting up a first run. Completing it turns it off " +
+                             "for that save on its own.");
 
             MapMarkers = _cfg.CreateEntry("MapMarkers", true,
                 description: "Show a marker on the phone map for each driver whose van is " +
